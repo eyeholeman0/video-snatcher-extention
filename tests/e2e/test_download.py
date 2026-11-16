@@ -1,0 +1,124 @@
+"""E2E: full download pipeline (detect → popup Download → file saved).
+
+Runs in ENGINE mode: the libav remux engine turns every source into a
+proper container (mp4/mkv, stream copy), so outputs are verified with
+ffprobe rather than byte-comparison. Subtitles are delivered as sidecar
+.vtt files and ARE byte-compared.
+
+NOTE: file NAMES cannot be asserted here — the CDP download behavior that
+headless Chrome requires rewrites targets to GUID-based names (in real
+Chrome the extension-requested names are kept; naming logic is covered by
+unit tests and tests/e2e/verify_real_chrome.py).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from conftest import (
+    assert_av_media,
+    probe_media,
+    requires_engine,
+    tab_id_for,
+    wait_for_downloads,
+    wait_for_media,
+)
+
+FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
+
+pytestmark = requires_engine
+
+
+@pytest.fixture(autouse=True)
+def clean_downloads(service_worker):
+    """chrome.downloads history persists per browser context; erase it so
+    wait_for_downloads can't match a previous test's completed download."""
+    service_worker.evaluate("chrome.downloads.erase({})")
+    yield
+
+
+def trigger_download(page) -> None:
+    page.locator(".media-card button.primary").first.click()
+    # Job row appears in the popup.
+    page.wait_for_selector(".job", timeout=10_000)
+
+
+def test_download_progressive(page, fixture_server, service_worker, ext_id):
+    page.goto(f"{fixture_server}/pages/progressive.html")
+    tab_id = tab_id_for(page, service_worker)
+    wait_for_media(page, ext_id, tab_id)
+
+    trigger_download(page)
+    item = wait_for_downloads(service_worker)[0]
+
+    saved = Path(item["filename"])
+    assert saved.exists(), f"missing {saved}"
+    assert_av_media(saved)
+
+    # The completed download shows up in the popup history.
+    page.goto(f"chrome-extension://{ext_id}/popup/popup.html?tabId={tab_id}")
+    page.locator(".history-row").first.wait_for(state="attached", timeout=10_000)
+    assert page.locator(".history-name").first.text_content() == saved.name
+
+
+def test_download_hls(page, fixture_server, service_worker, ext_id):
+    page.goto(f"{fixture_server}/pages/hls.html")
+    tab_id = tab_id_for(page, service_worker)
+    wait_for_media(page, ext_id, tab_id)
+
+    trigger_download(page)
+    item = wait_for_downloads(service_worker)[0]
+
+    saved = Path(item["filename"])
+    assert saved.exists(), f"missing {saved}"
+    assert_av_media(saved)  # remuxed from TS segments to mp4
+
+
+def test_download_dash(page, fixture_server, service_worker, ext_id):
+    page.goto(f"{fixture_server}/pages/dash.html")
+    tab_id = tab_id_for(page, service_worker)
+    wait_for_media(page, ext_id, tab_id)
+
+    trigger_download(page)
+    item = wait_for_downloads(service_worker)[0]
+
+    saved = Path(item["filename"])
+    assert saved.exists(), f"missing {saved}"
+    assert_av_media(saved)
+
+
+def test_download_hls_with_subtitle_sidecar(page, fixture_server, service_worker, ext_id):
+    """Multi-output job: remuxed media plus a byte-exact subtitle sidecar."""
+    page.goto(f"{fixture_server}/pages/hls-subs.html")
+    tab_id = tab_id_for(page, service_worker)
+    wait_for_media(page, ext_id, tab_id)
+
+    trigger_download(page)
+    items = wait_for_downloads(service_worker, count=2)
+    contents = sorted((Path(i["filename"]).read_bytes() for i in items), key=len)
+
+    expected_vtt = (FIXTURES / "hls" / "en.vtt").read_bytes()
+    assert contents[0] == expected_vtt
+    # The larger output is the remuxed media.
+    media = max(items, key=lambda i: Path(i["filename"]).stat().st_size)
+    assert_av_media(Path(media["filename"]))
+
+
+def test_download_audio_mp3(page, fixture_server, service_worker, ext_id):
+    """The Audio button extracts + transcodes the audio track to MP3."""
+    page.goto(f"{fixture_server}/pages/progressive.html")
+    tab_id = tab_id_for(page, service_worker)
+    wait_for_media(page, ext_id, tab_id)
+
+    page.locator(".media-card button.secondary").first.click()  # "Audio"
+    page.wait_for_selector(".job", timeout=10_000)
+    item = wait_for_downloads(service_worker)[0]
+
+    saved = Path(item["filename"])
+    assert saved.exists(), f"missing {saved}"
+    info = probe_media(saved)
+    types = {s["codec_type"] for s in info["streams"]}
+    assert types == {"audio"}, f"expected audio only, got {types}"
+    assert all(s["codec_name"] == "mp3" for s in info["streams"]), info["streams"]

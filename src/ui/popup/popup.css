@@ -1,0 +1,253 @@
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1a202c;
+  --muted: #64748b;
+  --card: #f1f5f9;
+  --accent: #2b6cb0;
+  --accent-fg: #ffffff;
+  --danger: #c53030;
+  --ok: #2f855a;
+  --radius: 8px;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a202c;
+    --fg: #e2e8f0;
+    --muted: #94a3b8;
+    --card: #2d3748;
+    --accent: #63b3ed;
+    --accent-fg: #1a202c;
+  }
+}
+
+body {
+  width: 380px;
+  max-height: 580px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 12px 12px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  padding: 10px 0 6px;
+  z-index: 1;
+}
+
+h1 {
+  font-size: 15px;
+  margin: 0;
+}
+
+h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 14px 0 6px;
+}
+
+.icon-btn {
+  border: none;
+  background: none;
+  font-size: 16px;
+  cursor: pointer;
+  color: var(--fg);
+}
+
+#settings-panel {
+  display: grid;
+  gap: 8px;
+  background: var(--card);
+  border-radius: var(--radius);
+  padding: 10px;
+  margin-bottom: 10px;
+}
+
+#settings-panel label {
+  display: grid;
+  gap: 3px;
+}
+
+#settings-panel label.row {
+  grid-auto-flow: column;
+  justify-content: start;
+  gap: 6px;
+  align-items: center;
+}
+
+#settings-panel small {
+  color: var(--muted);
+}
+
+input,
+select {
+  font: inherit;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--muted);
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.media-card {
+  background: var(--card);
+  border-radius: var(--radius);
+  padding: 10px;
+  margin-bottom: 8px;
+  display: grid;
+  gap: 8px;
+}
+
+.media-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.media-host {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.badge {
+  display: inline-block;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-right: 6px;
+}
+
+.badge.drm {
+  background: var(--danger);
+}
+
+.actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+button.primary,
+button.secondary {
+  font: inherit;
+  border-radius: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+button.primary {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+button.secondary {
+  background: transparent;
+  border-color: var(--muted);
+  color: var(--fg);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.job {
+  display: grid;
+  gap: 4px;
+  padding: 8px 0;
+  border-top: 1px solid var(--card);
+}
+
+.job:first-child {
+  border-top: none;
+}
+
+.job-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.job-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-status {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.job-status.done {
+  color: var(--ok);
+}
+
+.job-status.error {
+  color: var(--danger);
+}
+
+progress {
+  width: 100%;
+  height: 6px;
+}
+
+#empty-state {
+  text-align: center;
+  color: var(--muted);
+  padding: 24px 8px;
+}
+
+#empty-state .hint {
+  font-size: 11px;
+}
+
+.history-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--card);
+  font-size: 12px;
+}
+
+.history-row:first-child {
+  border-top: none;
+}
+
+.history-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-meta {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.history-time {
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+  align-self: center;
+}

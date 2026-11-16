@@ -1,0 +1,26 @@
+# Build output (regenerate with `npm run build`)
+dist/
+
+# Vendored engine wasm (regenerate with the engine build step, see README)
+vendor/
+tools/engine-build/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Python (e2e tests)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Generated test media (regenerate with `npm run fixtures`)
+tests/fixtures/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+*.log
