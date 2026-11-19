@@ -5,7 +5,7 @@
 
 import { pickPreferredVariant } from "../shared/quality.ts";
 import { downloader } from "./downloader.ts";
-import { broadcastState, startRouter } from "./router.ts";
+import { activeDownloadMediaIds, broadcastState, startRouter } from "./router.ts";
 import { registry } from "./registry.ts";
 import { settings } from "./settings.ts";
 import { startSniffer } from "./sniffer.ts";
@@ -13,16 +13,39 @@ import { startSniffer } from "./sniffer.ts";
 async function main(): Promise<void> {
   await registry.load();
   await downloader.init();
+  // Belt and braces: a stray unhandled rejection must never surface as an
+  // "extension error" in chrome://extensions — log and move on instead.
+  self.addEventListener("unhandledrejection", (ev) => {
+    console.warn("[video-snatcher] unhandled rejection", ev.reason);
+    ev.preventDefault();
+  });
 
   startSniffer();
   startRouter();
 
-  // Badge: number of media detected on the active tab.
-  registry.onChange(() => void updateBadge());
+  // Badge: number of media detected on the active tab. State is broadcast
+  // too — a popup opened before detection finishes must still show the
+  // media when it lands (registry reads happen only once, at popup open).
+  registry.onChange(() => {
+    void updateBadge();
+    void broadcastState();
+  });
   downloader.onChange(() => void broadcastState());
   chrome.tabs.onActivated.addListener(() => void updateBadge());
   chrome.tabs.onRemoved.addListener((tabId) => {
-    void registry.clearTab(tabId);
+    registry.clearTab(tabId).catch(reportSwError);
+  });
+  // A page navigation starts a new "detection session": clear the old
+  // list — except anything a download still needs (like Video Download
+  // Helper does). Extension pages (the popup opened as a tab) don't count.
+  chrome.webNavigation.onCommitted.addListener((details) => {
+    if (details.frameId !== 0 || details.tabId < 0) return;
+    if (details.url.startsWith("chrome-extension:")) return;
+    registry.beginSession(details.tabId); // in-flight detections from the old page must not land here
+    registry
+      .keepOnly(details.tabId, activeDownloadMediaIds())
+      .then(() => updateBadge())
+      .catch(reportSwError);
   });
 
   chrome.runtime.onInstalled.addListener(setupContextMenus);
@@ -40,6 +63,11 @@ async function main(): Promise<void> {
   });
 
   await updateBadge();
+}
+
+/** Log-and-continue for floating async work in event listeners. */
+function reportSwError(err: unknown): void {
+  console.warn("[video-snatcher] background action failed", err);
 }
 
 function setupContextMenus(): void {
@@ -87,4 +115,4 @@ async function updateBadge(): Promise<void> {
   }
 }
 
-void main();
+void main().catch(reportSwError);

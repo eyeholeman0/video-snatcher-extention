@@ -19,10 +19,11 @@ import type {
   SwToOffscreen,
 } from "../shared/messages.ts";
 import { deriveBasename } from "../shared/filename.ts";
-import { delay, hashString } from "../shared/util.ts";
+import { hashString } from "../shared/util.ts";
 import * as opfs from "../shared/opfs.ts";
 import { clearAllReplayRules, installReplayRules, splitHeaders } from "./headers.ts";
 import { history } from "./history.ts";
+import { sendToOffscreen } from "./offscreen.ts";
 import { registry } from "./registry.ts";
 import { settings } from "./settings.ts";
 
@@ -31,7 +32,12 @@ const STORAGE_KEY = "download_jobs";
 export class DownloadManager {
   #jobs = new Map<string, DownloadJob>();
   #loaded = false;
-  #active = 0;
+  /**
+   * Jobs currently occupying a concurrency slot. A Set, not a counter:
+   * every terminal path (done, error, cancel) deletes its id, and deletes
+   * are idempotent — racing terminal events can't corrupt the count.
+   */
+  #activeJobs = new Set<string>();
   /** browserDownloadId → job id, for chrome.downloads completion events. */
   #byBrowserId = new Map<number, string>();
   /** jobId → downloads still pending (main file + subtitle sidecars). */
@@ -61,7 +67,11 @@ export class DownloadManager {
       }
     }
     await this.#persist();
-    chrome.downloads.onChanged.addListener((delta) => this.#onDownloadChanged(delta));
+    chrome.downloads.onChanged.addListener((delta) => {
+      this.#onDownloadChanged(delta).catch((err) =>
+        console.warn("[video-snatcher] download tracking failed", err),
+      );
+    });
   }
 
   jobs(): DownloadJob[] {
@@ -108,13 +118,19 @@ export class DownloadManager {
       this.#emit();
       return;
     }
-    // Ask the engine to abort; the error/result path will mark it canceled.
-    await sendToOffscreen({ type: "engine:abort", payload: { jobId } });
+    if (job.status === "done" || job.status === "error" || job.status === "canceled") return;
+    // The engine reports nothing back for an abort (it exits silently), so
+    // the job is finalized right here. If a result/error message was already
+    // in flight, its terminal handling is idempotent with this one.
+    await sendToOffscreen({ type: "engine:abort", payload: { jobId } }).catch(() => undefined);
     job.status = "canceled";
-    await this.#persist();
-    this.#emit();
+    job.finishedAt = Date.now();
     await this.#releaseRules(jobId);
     await this.#cleanupEngine(jobId);
+    this.#activeJobs.delete(jobId);
+    await this.#persist();
+    this.#emit();
+    void this.#pump();
   }
 
   /** Route engine messages (called from the runtime router). */
@@ -126,6 +142,8 @@ export class DownloadManager {
           console.warn("[video-snatcher] progress for unknown job", message.payload.jobId);
           return;
         }
+        // A late progress tick must not resurrect a canceled/failed job.
+        if (job.status === "canceled" || job.status === "error" || job.status === "done") return;
         const { progress } = message.payload;
         job.status = progress.status === "finalizing" ? "finalizing" : "downloading";
         job.progress = progress.fraction;
@@ -139,7 +157,7 @@ export class DownloadManager {
       case "engine:error": {
         const job = this.#jobs.get(message.payload.jobId);
         if (!job) {
-          console.error("[video-snatcher] engine error for unknown job", message.payload);
+          console.warn("[video-snatcher] engine error for unknown job", message.payload);
           return;
         }
         if (job.status !== "canceled") {
@@ -147,7 +165,7 @@ export class DownloadManager {
           job.error = message.payload.message;
           job.finishedAt = Date.now();
         }
-        this.#active = Math.max(0, this.#active - 1);
+        this.#activeJobs.delete(job.id);
         await this.#releaseRules(job.id);
         await this.#persist();
         this.#emit();
@@ -160,11 +178,26 @@ export class DownloadManager {
         if (job.status === "canceled") {
           await this.#releaseRules(job.id);
           await this.#cleanupEngine(job.id);
-          this.#active = Math.max(0, this.#active - 1);
+          this.#activeJobs.delete(job.id);
           void this.#pump();
           return;
         }
-        await this.#finalize(job, message.payload.outputs);
+        try {
+          await this.#finalize(job, message.payload.outputs);
+        } catch (err) {
+          // chrome.downloads refused the output — fail the job and free its
+          // queue slot instead of stalling the whole queue.
+          this.#pendingOutputs.delete(job.id);
+          job.status = "error";
+          job.error = err instanceof Error ? err.message : String(err);
+          job.finishedAt = Date.now();
+          this.#activeJobs.delete(job.id);
+          await this.#releaseRules(job.id).catch(() => undefined);
+          await this.#cleanupEngine(job.id);
+          await this.#persist();
+          this.#emit();
+          void this.#pump();
+        }
         break;
       }
       case "engine:pong":
@@ -172,29 +205,44 @@ export class DownloadManager {
     }
   }
 
+  /**
+   * Start queued jobs up to the concurrency limit. Never rejects — call
+   * sites are `void`-ed from event handlers and a floating rejection would
+   * surface as an extension error.
+   */
   async #pump(): Promise<void> {
-    const max = (await settings.get()).maxConcurrentDownloads;
-    while (this.#active < max) {
-      const next = [...this.#jobs.values()].find((j) => j.status === "queued");
-      if (!next) return;
-      this.#active++;
-      next.status = "downloading";
-      await this.#persist();
-      this.#emit();
-      void this.#run(next).catch(async (err) => {
-        next.status = "error";
-        next.error = err instanceof Error ? err.message : String(err);
-        this.#active = Math.max(0, this.#active - 1);
+    try {
+      const max = (await settings.get()).maxConcurrentDownloads;
+      while (this.#activeJobs.size < max) {
+        const next = [...this.#jobs.values()].find((j) => j.status === "queued");
+        if (!next) return;
+        this.#activeJobs.add(next.id);
+        next.status = "downloading";
         await this.#persist();
         this.#emit();
-        void this.#pump();
-      });
+        void this.#run(next).catch(async (err) => {
+          // Failure before the engine even started (bad media, dead
+          // offscreen): free the slot and any rules/protection taken.
+          next.status = "error";
+          next.error = err instanceof Error ? err.message : String(err);
+          next.finishedAt = Date.now();
+          this.#activeJobs.delete(next.id);
+          registry.unprotect(next.mediaId);
+          await this.#releaseRules(next.id).catch(() => undefined);
+          await this.#persist().catch(() => undefined);
+          this.#emit();
+          void this.#pump();
+        });
+      }
+    } catch (err) {
+      console.warn("[video-snatcher] pump failed", err);
     }
   }
 
   async #run(job: DownloadJob): Promise<void> {
     const media = await registry.findAnywhere(job.mediaId);
     if (!media) throw new Error("media no longer available");
+    registry.protect(media.id); // never evicted while the job runs
     const source = await buildEngineSource(media, job.variantId, job.options);
 
     // Replay forbidden headers (Cookie/Referer/Origin/UA) onto the engine's
@@ -223,41 +271,38 @@ export class DownloadManager {
    * Hand the finished files to chrome.downloads via the worker-created
    * blob URLs (service workers cannot create blob URLs themselves). The
    * job completes when its last download (main + subtitle sidecars) lands.
+   * Throws when chrome.download rejects the outputs (caller fails the job).
    */
   async #finalize(job: DownloadJob, outputs: EngineOutput[]): Promise<void> {
     if (outputs.length === 0) throw new Error("engine returned no outputs");
-    try {
-      const s = await settings.get();
-      this.#pendingOutputs.set(job.id, outputs.length);
-      let first = true;
-      for (const out of outputs) {
-        const relPath = joinSubdir(job.options.subdir ?? s.downloadSubdir, out.filename);
-        const browserDownloadId = await chrome.downloads.download({
-          url: out.blobUrl,
-          filename: relPath,
-          conflictAction: "uniquify",
-          saveAs: false,
-        });
-        this.#byBrowserId.set(browserDownloadId, job.id);
-        if (first) {
-          job.browserDownloadId = browserDownloadId;
-          first = false;
-        }
+    const s = await settings.get();
+    this.#pendingOutputs.set(job.id, outputs.length);
+    let first = true;
+    for (const out of outputs) {
+      const relPath = joinSubdir(job.options.subdir ?? s.downloadSubdir, out.filename);
+      const browserDownloadId = await chrome.downloads.download({
+        url: out.blobUrl,
+        filename: relPath,
+        conflictAction: "uniquify",
+        saveAs: false,
+      });
+      this.#byBrowserId.set(browserDownloadId, job.id);
+      if (first) {
+        job.browserDownloadId = browserDownloadId;
+        first = false;
       }
-      job.status = "finalizing";
-      await this.#persist();
-      this.#emit();
-      // Completion is handled in #onDownloadChanged; engine cleanup
-      // (blob revoke + OPFS delete) happens when the last one lands.
-    } catch (err) {
-      this.#pendingOutputs.delete(job.id);
-      await this.#cleanupEngine(job.id);
-      throw err;
     }
+    job.status = "finalizing";
+    await this.#persist();
+    this.#emit();
+    // Completion is handled in #onDownloadChanged; engine cleanup
+    // (blob revoke + OPFS delete) happens when the last one lands.
   }
 
   /** Revoke the worker's blob URL and drop the job's OPFS directory. */
   async #cleanupEngine(jobId: string): Promise<void> {
+    const job = this.#jobs.get(jobId);
+    if (job) registry.unprotect(job.mediaId);
     try {
       await sendToOffscreen({ type: "engine:cleanup", payload: { jobId } });
     } catch {
@@ -319,7 +364,7 @@ export class DownloadManager {
     }
     job.finishedAt = Date.now();
     await this.#releaseRules(jobId);
-    this.#active = Math.max(0, this.#active - 1);
+    this.#activeJobs.delete(jobId);
     await this.#persist();
     this.#emit();
     await this.#cleanupEngine(jobId);
@@ -420,58 +465,6 @@ async function notifyDownloadDone(job: DownloadJob): Promise<void> {
     });
   } catch {
     /* notifications may be disabled */
-  }
-}
-
-// ── offscreen messaging ──────────────────────────────────────────────────
-
-const OFFSCREEN_URL = "offscreen/offscreen.html";
-const OFFSCREEN_PING_ATTEMPTS = 20;
-const OFFSCREEN_PING_DELAY_MS = 250;
-
-async function sendToOffscreen(message: SwToOffscreen): Promise<void> {
-  await ensureOffscreenReady();
-  await chrome.runtime.sendMessage(message);
-}
-
-/**
- * Make sure the offscreen document exists AND its message listener is
- * attached: createDocument() resolves before the module script runs, so an
- * immediate sendMessage can be dropped. Ping/pong proves readiness.
- */
-async function ensureOffscreenReady(): Promise<void> {
-  for (let attempt = 0; attempt < OFFSCREEN_PING_ATTEMPTS; attempt++) {
-    try {
-      const reply = (await chrome.runtime.sendMessage({
-        type: "engine:ping",
-        payload: {},
-      })) as { type?: string } | undefined;
-      if (reply?.type === "engine:pong") return;
-    } catch {
-      /* no receiver yet */
-    }
-    await createOffscreen();
-    await delay(OFFSCREEN_PING_DELAY_MS);
-  }
-  throw new Error("offscreen engine host did not become ready");
-}
-
-async function createOffscreen(): Promise<void> {
-  const contexts = await chrome.runtime.getContexts({
-    contextTypes: ["OFFSCREEN_DOCUMENT" as chrome.runtime.ContextType],
-  });
-  if (contexts.length > 0) return;
-  try {
-    await chrome.offscreen.createDocument({
-      url: OFFSCREEN_URL,
-      reasons: ["WORKERS" as chrome.offscreen.Reason],
-      justification: "Runs the media download/remux worker",
-    });
-  } catch (err) {
-    // Race with another creator is fine; anything else surfaces at ping.
-    if (!String(err).includes("single offscreen")) {
-      console.warn("[video-snatcher] offscreen create failed", err);
-    }
   }
 }
 
