@@ -58,7 +58,13 @@ export interface MediaRecord {
   subtitles: SubtitleTrack[];
   /** HLS-only: separate audio playlists; variants reference them by audioGroupId. */
   audioRenditions?: AudioRendition[];
+  /** Duration in seconds (manifest math or page metadata). */
   duration?: number;
+  /** Total file size in bytes (progressive only — from Content-Length). */
+  size?: number;
+  /** Source video dimensions (page metadata). */
+  width?: number;
+  height?: number;
   thumbnailUrl?: string;
   /** DRM detected → refuse to download. */
   hasDrm: boolean;
@@ -161,8 +167,13 @@ export interface HistoryEntry {
 
 /** Snapshot sent to the UI on connect and on every change. */
 export interface UiState {
+  /** Default tab for the UI: the requested tab or the browser's active tab. */
   activeTabId: number | null;
-  /** Media detected on the active tab, newest first. */
+  /**
+   * Detected media across ALL tabs, newest first — broadcasts are received
+   * by every open popup and each shows its own tab, so the payload is
+   * self-describing: filter by `MediaRecord.tabId`.
+   */
   media: MediaRecord[];
   jobs: DownloadJob[];
   settings: Settings;

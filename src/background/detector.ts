@@ -15,6 +15,7 @@ import type {
 } from "../shared/types.ts";
 import { hashString } from "../shared/util.ts";
 import { installReplayRules, splitHeaders } from "./headers.ts";
+import { grabPageMetadata } from "./metadata.ts";
 import { registry } from "./registry.ts";
 
 export interface DetectionCandidate {
@@ -22,6 +23,10 @@ export interface DetectionCandidate {
   url: string;
   tabId: number;
   requestHeaders: Record<string, string>;
+  /** Content-Length of the response (progressive only). */
+  size?: number;
+  /** Tab detection session (registry.generation) captured at sniff time. */
+  generation: number;
 }
 
 /** Avoid re-fetching the same manifest repeatedly (SPA loops, retries). */
@@ -47,7 +52,7 @@ export async function detectMedia(candidate: DetectionCandidate): Promise<void> 
         : await buildManifestRecord(candidate, id);
     if (!record) return;
 
-    await registerWithDedup(record);
+    await registerWithDedup(record, candidate.generation);
   } catch (err) {
     // Detection is best-effort: a failed manifest fetch must never break
     // the sniffer. Log and move on.
@@ -60,6 +65,7 @@ async function buildProgressiveRecord(
   id: string,
 ): Promise<MediaRecord | null> {
   const container = containerFromUrl(candidate.url);
+  const meta = await grabPageMetadata(candidate.tabId, candidate.url);
   return {
     id,
     kind: "progressive",
@@ -77,6 +83,11 @@ async function buildProgressiveRecord(
       },
     ],
     subtitles: [],
+    duration: meta?.duration,
+    size: candidate.size,
+    width: meta?.width,
+    height: meta?.height,
+    thumbnailUrl: meta?.poster ?? meta?.ogImage,
     hasDrm: false,
     detectedAt: Date.now(),
     requestHeaders: candidate.requestHeaders,
@@ -110,20 +121,22 @@ async function buildManifestRecord(
   return buildDashRecord(candidate, id, text, pageUrl, title);
 }
 
-function buildHlsRecord(
+async function buildHlsRecord(
   candidate: DetectionCandidate,
   id: string,
   text: string,
   pageUrl: string,
   title: string,
-): MediaRecord | null {
+): Promise<MediaRecord | null> {
   const playlist = parseM3u8(text, candidate.url);
+  const meta = await grabPageMetadata(candidate.tabId, candidate.url);
   const base: Omit<MediaRecord, "variants" | "subtitles" | "kind"> = {
     id,
     masterUrl: candidate.url,
     tabId: candidate.tabId,
     pageUrl,
     title,
+    thumbnailUrl: meta?.poster ?? meta?.ogImage,
     hasDrm: false,
     detectedAt: Date.now(),
     requestHeaders: candidate.requestHeaders,
@@ -136,6 +149,7 @@ function buildHlsRecord(
       variants: variantsFromMaster(playlist, id),
       subtitles: subtitlesFromHls(playlist),
       audioRenditions: audioFromHls(playlist),
+      duration: await probeHlsDuration(candidate, playlist),
     };
   }
   return {
@@ -201,14 +215,15 @@ function variantFromMediaPlaylist(
   };
 }
 
-function buildDashRecord(
+async function buildDashRecord(
   candidate: DetectionCandidate,
   id: string,
   text: string,
   pageUrl: string,
   title: string,
-): MediaRecord | null {
+): Promise<MediaRecord | null> {
   const mpd = parseMpd(text, candidate.url);
+  const meta = await grabPageMetadata(candidate.tabId, candidate.url);
   return {
     id,
     kind: "dash",
@@ -224,6 +239,7 @@ function buildDashRecord(
       url: s.url,
       format: s.format,
     })),
+    thumbnailUrl: meta?.poster ?? meta?.ogImage,
     hasDrm: mpd.hasDrm === true,
     detectedAt: Date.now(),
     requestHeaders: candidate.requestHeaders,
@@ -262,9 +278,10 @@ function repUrl(rep: DashRepresentation): string {
 /**
  * Parent/child dedup:
  *  - a media playlist that is a variant of an already-known master is skipped;
- *  - registering a master evicts child records that match its variants.
+ *  - registering a master evicts child records that match its variants;
+ *  - records whose tab navigated away mid-detection are dropped.
  */
-async function registerWithDedup(record: MediaRecord): Promise<void> {
+async function registerWithDedup(record: MediaRecord, generation: number): Promise<void> {
   const siblings = await registry.forTab(record.tabId);
   const variantUrls = new Set(record.variants.map((v) => v.url));
 
@@ -276,7 +293,7 @@ async function registerWithDedup(record: MediaRecord): Promise<void> {
       await registry.remove(record.tabId, sibling.id);
     }
   }
-  await registry.add(record);
+  await registry.add(record, generation);
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────
@@ -284,6 +301,27 @@ async function registerWithDedup(record: MediaRecord): Promise<void> {
 function totalDuration(playlist: HlsMediaPlaylist): number | undefined {
   if (playlist.segments.length === 0) return undefined;
   return playlist.segments.reduce((sum, s) => sum + s.duration, 0);
+}
+
+/**
+ * Best-effort duration for master playlists: fetch one variant's media
+ * playlist and sum its EXTINF values. One extra request at detection time;
+ * failures leave duration undefined.
+ */
+async function probeHlsDuration(
+  candidate: DetectionCandidate,
+  master: HlsMasterPlaylist,
+): Promise<number | undefined> {
+  const variant = master.variants[master.variants.length - 1] ?? master.variants[0];
+  if (!variant) return undefined;
+  try {
+    const { fetchHeaders } = splitHeaders(candidate.requestHeaders);
+    const response = await fetch(variant.url, { headers: fetchHeaders, credentials: "include" });
+    if (!response.ok) return undefined;
+    return totalDuration(parseM3u8(await response.text(), variant.url) as HlsMediaPlaylist);
+  } catch {
+    return undefined;
+  }
 }
 
 function variantLabel(width?: number, height?: number, bandwidth?: number): string {

@@ -97,17 +97,40 @@ export function domainForDnr(url: string): string | null {
   }
 }
 
+/** Hosts to scope replay rules to: the exact host plus its base domain. */
+function hostsForDnr(urls: string[]): string[] {
+  const hosts = new Set<string>();
+  for (const url of urls) {
+    try {
+      const host = new URL(url).hostname;
+      if (host) hosts.add(host);
+      const base = domainForDnr(url);
+      if (base) hosts.add(base);
+    } catch {
+      /* skip unparseable */
+    }
+  }
+  return [...hosts];
+}
+
 /**
- * Install DNR session rules that set the given request headers on
- * extension-initiated requests to the media domain. Returns a cleanup fn.
+ * Install DNR session rules that set the given request headers on requests
+ * to the media hosts. Returns a cleanup fn.
+ *
+ * Note: the rules deliberately do NOT scope by initiator — DNR
+ * `initiatorDomains` does not match this extension's own fetches (the
+ * extension id is not a domain), which is exactly the fetch that needs the
+ * replayed headers. This matches the Video Download Helper rule shape
+ * (modifyHeaders + no initiator scoping); rules live only for the duration
+ * of a job / manifest fetch.
  */
 export async function installReplayRules(
   urls: string[],
   dnrHeaders: Record<string, string>,
 ): Promise<() => Promise<void>> {
-  const domains = [...new Set(urls.map((u) => domainForDnr(u)).filter((d): d is string => !!d))];
+  const hosts = hostsForDnr(urls);
   const headerEntries = Object.entries(dnrHeaders);
-  if (domains.length === 0 || headerEntries.length === 0) {
+  if (hosts.length === 0 || headerEntries.length === 0) {
     return async () => undefined;
   }
 
@@ -124,10 +147,8 @@ export async function installReplayRules(
         requestHeaders: [{ header, operation: setOp, value }],
       },
       condition: {
-        // Only our own fetches (SW / offscreen / engine worker)…
-        initiatorDomains: [chrome.runtime.id],
-        // …to hosts of this media (DNR domain match includes subdomains).
-        requestDomains: domains,
+        // Hosts of this media (DNR domain match includes subdomains).
+        requestDomains: hosts,
         resourceTypes: ["xmlhttprequest", "media", "other"] as unknown as chrome.declarativeNetRequest.ResourceType[],
       },
     }),

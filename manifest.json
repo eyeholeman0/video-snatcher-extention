@@ -5,11 +5,13 @@
   "description": "Detect and download streaming video (HLS / DASH / progressive).",
   "permissions": [
     "webRequest",
+    "webNavigation",
     "downloads",
     "offscreen",
     "declarativeNetRequest",
     "storage",
     "tabs",
+    "scripting",
     "contextMenus",
     "notifications",
     "unlimitedStorage"

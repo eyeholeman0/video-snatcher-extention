@@ -7,6 +7,7 @@
 import type { MediaKind } from "../shared/types.ts";
 import { headerCapture } from "./headers.ts";
 import { detectMedia, type DetectionCandidate } from "./detector.ts";
+import { registry } from "./registry.ts";
 
 const OBSERVED_TYPES: chrome.webRequest.ResourceType[] = [
   "xmlhttprequest",
@@ -23,13 +24,16 @@ const SEGMENT_EXT = /\.(m4s|cmfv|cmfa|cmft|ts)$/i;
 const PROGRESSIVE_EXT = /\.(mp4|m4v|webm|mkv|mov|flv|ogv|mp3|m4a|aac|ogg|opus|wav|flac)$/i;
 
 export function startSniffer(): void {
+  // "extraHeaders" is required to see Cookie/Referer/Origin (and friends):
+  // without it Chrome strips exactly the headers hotlink-protected CDNs
+  // check, and the replay-on-download path has nothing to work with.
   chrome.webRequest.onSendHeaders.addListener(
     (details) => {
       if (!isCandidateRequest(details)) return;
       headerCapture.record(details.requestId, details.requestHeaders ?? []);
     },
     { urls: ["<all_urls>"], types: OBSERVED_TYPES },
-    ["requestHeaders"],
+    ["requestHeaders", "extraHeaders"],
   );
 
   chrome.webRequest.onResponseStarted.addListener(
@@ -41,27 +45,60 @@ export function startSniffer(): void {
       const contentLength = Number(getHeader(details.responseHeaders, "content-length") ?? 0);
       const kind = classify(details.url, contentType, details.type, contentLength);
       if (!kind) return;
+      // Captured synchronously at sniff time: detection below is async and
+      // must not outlive the page it saw the request on.
+      const sniffGeneration = registry.generation(details.tabId);
 
-      void detectMedia({
-        kind,
-        url: details.url,
-        tabId: details.tabId,
-        requestHeaders: headers,
-      } satisfies DetectionCandidate);
+      void (async () => {
+        const tabId = await resolveTabId(details.tabId, details.initiator);
+        if (tabId === null) return;
+        await detectMedia({
+          kind,
+          url: details.url,
+          tabId,
+          requestHeaders: headers,
+          size: kind === "progressive" && contentLength > 0 ? contentLength : undefined,
+          generation: tabId === details.tabId ? sniffGeneration : registry.generation(tabId),
+        } satisfies DetectionCandidate);
+      })().catch((err) => console.warn("[video-snatcher] sniff handling failed", err));
     },
     { urls: ["<all_urls>"], types: OBSERVED_TYPES },
-    ["responseHeaders"],
+    ["responseHeaders", "extraHeaders"],
   );
 }
 
 /** Filter out extension-internal traffic and non-page requests. */
 function isCandidateRequest(details: { tabId: number; initiator?: string }): boolean {
-  if (details.tabId < 0) return false;
   const initiator = details.initiator ?? "";
   if (initiator.startsWith("chrome-extension:") || initiator.startsWith("moz-extension:")) {
     return false;
   }
+  // tabId < 0 means the request came from a page's service worker — kept when
+  // an http initiator exists (resolveTabId attributes it to the right tab).
+  if (details.tabId < 0 && !/^https?:/.test(initiator)) return false;
   return true;
+}
+
+/**
+ * Requests from a page's service worker arrive with tabId -1; attribute them
+ * to a live tab on the initiator's origin so the media lands in its list.
+ */
+async function resolveTabId(tabId: number, initiator?: string): Promise<number | null> {
+  if (tabId >= 0) return tabId;
+  try {
+    const origin = new URL(initiator ?? "").host;
+    const tabs = await chrome.tabs.query({});
+    const match = tabs.find((t) => {
+      try {
+        return t.url !== undefined && new URL(t.url).host === origin;
+      } catch {
+        return false;
+      }
+    });
+    return match?.id ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function classify(
@@ -73,8 +110,26 @@ export function classify(
   const path = safePath(url);
   const type = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
 
-  if (type.includes("mpegurl") || /\.m3u8$/i.test(path)) return "hls";
-  if (type === "application/dash+xml" || /\.mpd$/i.test(path)) return "dash";
+  // Animated images (GIF/GIFV/AVIF stickers) are noise on real pages.
+  if (type.startsWith("image/") || type === "video/gif" || /\.(gif|gifv)$/i.test(path)) {
+    return null;
+  }
+
+  // Known media files: stream segments (handled below) or progressive files.
+  // They must not trip the loose manifest URL hints below — CDN paths like
+  // /hls/seg001.ts are not playlists.
+  const isMediaFile = SEGMENT_EXT.test(path) || PROGRESSIVE_EXT.test(path);
+
+  // Manifests: content-type is authoritative; otherwise a stream hint
+  // ANYWHERE in the URL. Real players hide playlists behind extension-less
+  // API URLs (?format=m3u8, /api/hls, …) served with generic content types —
+  // loose URL matching is exactly how Video Download Helper catches them.
+  if (type.includes("mpegurl")) return "hls";
+  if (type.includes("dash")) return "dash";
+  if (!isMediaFile) {
+    if (/\b(m3u8|mpegurl|hls)\b/i.test(url)) return "hls";
+    if (/\b(mpd|dash)\b/i.test(url)) return "dash";
+  }
 
   // Segmented sub-resources of a stream we already track via the manifest.
   if (SEGMENT_EXT.test(path) && resourceType !== "media") return null;
@@ -87,9 +142,12 @@ export function classify(
 
   if (!looksProgressive) return null;
 
-  // Size gate: tiny clips (tracking pixels, previews) are noise, unless the
-  // browser itself is playing the URL as media (resourceType === "media").
-  if (resourceType !== "media" && contentLength > 0 && contentLength < MIN_PROGRESSIVE_BYTES) {
+  // Size gate: ad pixels, tracking clips, tiny GIF-like previews and
+  // autocomplete thumbnails never make the list. Unknown length (chunked
+  // streams) is only accepted when the browser itself plays the URL.
+  if (contentLength > 0) {
+    if (contentLength < MIN_PROGRESSIVE_BYTES) return null;
+  } else if (resourceType !== "media") {
     return null;
   }
   return "progressive";

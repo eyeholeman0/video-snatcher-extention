@@ -9,13 +9,35 @@
 import type { MediaRecord } from "../shared/types.ts";
 
 const STORAGE_KEY = "media_registry";
-const MAX_PER_TAB = 50;
+/** Real pages accumulate ad/GIF noise — keep the list short and current. */
+const MAX_PER_TAB = 12;
+/** Entries older than this are dropped (unless part of an active job). */
+const ENTRY_TTL_MS = 30 * 60 * 1000;
 
 export class MediaRegistry {
   #tabs = new Map<number, Map<string, MediaRecord>>();
   #loaded = false;
+  /** Media referenced by active download jobs — never evicted. */
+  #protected = new Set<string>();
+  /**
+   * Per-tab detection session counter, bumped on every top-level navigation.
+   * Detection is async (manifest fetch + metadata grab can take seconds), so
+   * a sniff started on page A may complete after the tab moved to page B —
+   * callers capture the generation at sniff time and add() refuses stale ones.
+   */
+  #generation = new Map<number, number>();
   /** Listeners notified after every mutation (for badge + UI updates). */
   #listeners = new Set<(tabId: number) => void>();
+
+  /** Current detection-session generation for a tab (capture at sniff time). */
+  generation(tabId: number): number {
+    return this.#generation.get(tabId) ?? 0;
+  }
+
+  /** Start a new detection session for a tab (top-level navigation). */
+  beginSession(tabId: number): void {
+    this.#generation.set(tabId, this.generation(tabId) + 1);
+  }
 
   async load(): Promise<void> {
     if (this.#loaded) return;
@@ -32,9 +54,23 @@ export class MediaRegistry {
     return () => this.#listeners.delete(listener);
   }
 
-  /** Insert or refresh a record. Returns true when newly added. */
-  async add(record: MediaRecord): Promise<boolean> {
+  /** Mark media as part of an active job (never evicted). */
+  protect(mediaId: string): void {
+    this.#protected.add(mediaId);
+  }
+
+  unprotect(mediaId: string): void {
+    this.#protected.delete(mediaId);
+  }
+
+  /**
+   * Insert or refresh a record. Returns true when newly added.
+   * `generation` is the tab's detection-session counter captured at sniff
+   * time; the record is dropped when the tab navigated in the meantime.
+   */
+  async add(record: MediaRecord, generation?: number): Promise<boolean> {
     await this.load();
+    if (generation !== undefined && generation !== this.generation(record.tabId)) return false;
     let tab = this.#tabs.get(record.tabId);
     if (!tab) {
       tab = new Map();
@@ -48,13 +84,44 @@ export class MediaRegistry {
       detectedAt: existing?.detectedAt ?? record.detectedAt,
       title: existing?.title || record.title,
     });
-    if (tab.size > MAX_PER_TAB) {
-      const oldest = [...tab.values()].sort((a, b) => a.detectedAt - b.detectedAt)[0];
-      if (oldest) tab.delete(oldest.id);
-    }
+    this.#prune(tab);
     await this.#persist();
     this.#emit(record.tabId);
     return isNew;
+  }
+
+  /** Drop a tab's entries except the given ids (e.g. active downloads). */
+  async keepOnly(tabId: number, keepIds: Set<string>): Promise<void> {
+    await this.load();
+    const tab = this.#tabs.get(tabId);
+    if (!tab) return;
+    let changed = false;
+    for (const id of [...tab.keys()]) {
+      if (!keepIds.has(id)) {
+        tab.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      await this.#persist();
+      this.#emit(tabId);
+    }
+  }
+
+  /** TTL + cap eviction, skipping media referenced by active jobs. */
+  #prune(tab: Map<string, MediaRecord>): void {
+    const now = Date.now();
+    for (const [id, rec] of tab) {
+      if (this.#protected.has(id)) continue;
+      if (now - rec.detectedAt > ENTRY_TTL_MS) tab.delete(id);
+    }
+    while (tab.size > MAX_PER_TAB) {
+      const victim = [...tab.values()]
+        .filter((r) => !this.#protected.has(r.id))
+        .sort((a, b) => a.detectedAt - b.detectedAt)[0];
+      if (!victim) break;
+      tab.delete(victim.id);
+    }
   }
 
   async get(tabId: number, mediaId: string): Promise<MediaRecord | undefined> {
@@ -79,6 +146,18 @@ export class MediaRegistry {
     return [...tab.values()].sort((a, b) => b.detectedAt - a.detectedAt);
   }
 
+  /**
+   * Every record across all tabs, newest first. UI state broadcasts carry
+   * the full set (each record has its tabId) so every popup can pick its
+   * own tab's rows — broadcasts must not guess which tab a popup shows.
+   */
+  async all(): Promise<MediaRecord[]> {
+    await this.load();
+    return [...this.#tabs.values()]
+      .flatMap((tab) => [...tab.values()])
+      .sort((a, b) => b.detectedAt - a.detectedAt);
+  }
+
   async remove(tabId: number, mediaId: string): Promise<void> {
     await this.load();
     const tab = this.#tabs.get(tabId);
@@ -90,6 +169,7 @@ export class MediaRegistry {
 
   async clearTab(tabId: number): Promise<void> {
     await this.load();
+    this.#generation.delete(tabId);
     if (this.#tabs.delete(tabId)) {
       await this.#persist();
       this.#emit(tabId);
