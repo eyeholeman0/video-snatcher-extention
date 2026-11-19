@@ -26,11 +26,14 @@ function ffmpeg(args) {
   });
 }
 
-// Base clip (forced 1s keyframes so HLS splits into 3 segments)
+// Base clip (forced 1s keyframes so HLS splits into 3 segments; film-like
+// noise so the file is realistically large — it must clear the extension's
+// 512KB noise gate like a real-world video would).
 ffmpeg([
-  "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=15",
+  "-f", "lavfi", "-i", "testsrc=duration=3:size=640x360:rate=15",
   "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
-  "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+  "-vf", "noise=alls=25:allf=t",
+  "-c:v", "libx264", "-b:v", "2M", "-pix_fmt", "yuv420p", "-c:a", "aac",
   "-force_key_frames", "expr:gte(t,n_forced*1)",
   "-shortest", join(fixtures, "fixture.mp4"),
 ]);
@@ -78,7 +81,7 @@ writeFileSync(
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT3S">
   <Period>
     <AdaptationSet mimeType="video/mp4" codecs="avc1.42c00d,mp4a.40.2" lang="en">
-      <Representation id="muxed" bandwidth="500000" width="320" height="240">
+      <Representation id="muxed" bandwidth="2000000" width="640" height="360">
         <BaseURL>fixture.mp4</BaseURL>
         <SegmentBase>
           <Initialization range="0-720" />
@@ -147,6 +150,59 @@ writeFileSync(
   <script>
     fetch("../dash/muxed.mpd").then((r) => r.text()).then((t) => {
       document.title = "DASH fixture loaded";
+    });
+  </script>
+</body></html>
+`,
+  "utf8",
+);
+
+// Real-world player-API style: the manifest URL has NO file extension and a
+// generic content type — only URL sniffing (?format=m3u8 / ?format=mpd) can
+// classify the response. (Video Download Helper catches exactly these.)
+writeFileSync(
+  join(fixtures, "pages", "hls-hidden.html"),
+  `<!doctype html>
+<html><head><meta charset="utf-8"><title>HLS hidden fixture</title></head>
+<body>
+  <h1>HLS hidden fixture</h1>
+  <script>
+    fetch("/api/hls?id=42&format=m3u8").then((r) => r.text()).then(() => {
+      document.title = "HLS hidden fixture loaded";
+    });
+  </script>
+</body></html>
+`,
+  "utf8",
+);
+
+writeFileSync(
+  join(fixtures, "pages", "dash-hidden.html"),
+  `<!doctype html>
+<html><head><meta charset="utf-8"><title>DASH hidden fixture</title></head>
+<body>
+  <h1>DASH hidden fixture</h1>
+  <script>
+    fetch("/api/dash?id=7&format=mpd").then((r) => r.text()).then(() => {
+      document.title = "DASH hidden fixture loaded";
+    });
+  </script>
+</body></html>
+`,
+  "utf8",
+);
+
+// Hotlink-protected stream: the manifest 403s unless the request carries the
+// page's Referer (extension fetches must replay captured headers via DNR).
+writeFileSync(
+  join(fixtures, "pages", "hls-gated.html"),
+  `<!doctype html>
+<html><head><meta charset="utf-8"><title>HLS gated fixture</title></head>
+<body>
+  <h1>HLS gated fixture</h1>
+  <script>
+    fetch("/hls/vod.m3u8?token=secret").then((r) => r.text()).then(() => {
+      document.title = "HLS gated fixture loaded";
     });
   </script>
 </body></html>

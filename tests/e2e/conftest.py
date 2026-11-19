@@ -123,28 +123,48 @@ def page(context: BrowserContext):
     page.close()
 
 
-def tab_id_for(page: Page, service_worker) -> int:
-    """Playwright doesn't expose Chrome tab ids; ask the service worker."""
+def tab_id_for(page: Page, service_worker, retries: int = 5) -> int:
+    """Playwright doesn't expose Chrome tab ids; ask the service worker.
+
+    Retried because MV3 service workers suspend after ~30s idle and a call
+    in flight at suspension fails ("Service worker restarted").
+    """
     url = page.url
-    return service_worker.evaluate(
-        """async (url) => {
-            const tabs = await chrome.tabs.query({});
-            const tab = tabs.find(t => t.url === url);
-            return tab ? tab.id : -1;
-        }""",
-        url,
-    )
+    for _ in range(retries):
+        try:
+            found = service_worker.evaluate(
+                """async (url) => {
+                    const tabs = await chrome.tabs.query({});
+                    const tab = tabs.find(t => (t.url || '').startsWith(url.split('#')[0]));
+                    return tab ? tab.id : -1;
+                }""",
+                url,
+            )
+            if found >= 0:
+                return found
+        except Exception:
+            pass
+        page.wait_for_timeout(500)
+    return -1
 
 
 def wait_for_media(page: Page, ext_id: str, tab_id: int, count: int = 1, timeout_ms: int = 15_000) -> None:
-    """Reload the popup until `count` media cards are rendered.
+    """Open the popup and wait until `count` media cards are rendered.
 
     Uses locator waits, NOT page.wait_for_function: extension pages ship a
     strict CSP without 'unsafe-eval', which blocks Playwright's string
-    expression evaluation.
+    expression evaluation. Reloads once if nothing shows (state races).
     """
     page.goto(f"chrome-extension://{ext_id}/popup/popup.html?tabId={tab_id}")
-    page.locator(".media-card").nth(count - 1).wait_for(state="attached", timeout=timeout_ms)
+    try:
+        page.locator(".media-card").nth(count - 1).wait_for(
+            state="attached", timeout=timeout_ms // 2
+        )
+    except Exception:
+        page.reload()
+        page.locator(".media-card").nth(count - 1).wait_for(
+            state="attached", timeout=timeout_ms // 2
+        )
 
 
 def wait_for_downloads(service_worker, count: int = 1, timeout_ms: int = 60_000) -> list[dict]:

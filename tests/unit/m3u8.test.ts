@@ -212,7 +212,9 @@ test("parses a real ffmpeg-generated playlist", (t) => {
       "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
       "-c:v", "libx264", "-c:a", "aac",
       "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
-      "-hls_segment_filename", "seg%d.ts",
+      // Segment paths must stay inside the temp dir — a relative pattern
+      // writes seg*.ts into the process CWD (the repo root under npm test).
+      "-hls_segment_filename", join(dir, "seg%d.ts"),
       join(dir, "out.m3u8"),
     ];
     const result = spawnSync("ffmpeg", args, { shell: false, encoding: "utf8" });

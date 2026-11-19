@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import threading
+import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -15,9 +16,33 @@ FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
 
 class RangeHandler(SimpleHTTPRequestHandler):
-    """SimpleHTTPRequestHandler with byte-range support."""
+    """SimpleHTTPRequestHandler with byte-range support.
+
+    Also emulates real-world manifest delivery quirks that plain static
+    hosting does not cover:
+    - ``/api/hls?...`` / ``/api/dash?...`` serve manifests from extension-less
+      URLs with a generic content type (player-API style), the way real CDNs
+      hide ``?format=m3u8`` playlists from URL sniffing;
+    - ``*.m3u8?token=secret`` is gated on a page Referer (CDN hotlink
+      protection) — tests the extension's request-header replay.
+    """
 
     def send_head(self):  # noqa: ANN201
+        parsed = urllib.parse.urlparse(self.path)
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if "token" in query:
+            referer = self.headers.get("Referer", "")
+            if not referer.startswith(self._origin()):
+                self.send_error(403, "Missing or wrong Referer")
+                return None
+            # Never let Chrome's HTTP cache mask a broken header replay:
+            # the manifest must be re-fetched (and re-gated) every time.
+            self._no_store = True
+
+        if parsed.path.startswith("/api/"):
+            return self._send_api(parsed.path.removeprefix("/api/").rstrip("/"))
+
         range_header = self.headers.get("Range")
         if not range_header:
             return super().send_head()
@@ -45,8 +70,73 @@ class RangeHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         return _LimitedReader(f, end - start + 1)
 
+    def _origin(self) -> str:
+        host = self.headers.get("Host", "")
+        return f"http://{host}"
+
+    def _send_api(self, rel: str):  # noqa: ANN201
+        """Player-API routes: manifests and their (relative) sub-resources.
+
+        /api/hls        → hls/vod.m3u8          (extension-less manifest URL)
+        /api/dash       → dash/muxed.mpd
+        /api/seg0.ts    → hls/seg0.ts           (segments resolve against the
+        /api/fixture.mp4→ dash/fixture.mp4       manifest URL's base path)
+        """
+        if rel in ("", "hls"):
+            return self._send_fixture(Path("hls") / "vod.m3u8")
+        if rel == "dash":
+            return self._send_fixture(Path("dash") / "muxed.mpd")
+        for prefix in ("hls", "dash"):
+            if rel.startswith(prefix + "/"):
+                return self._send_fixture(Path(prefix) / rel.removeprefix(prefix + "/"))
+        for folder in ("hls", "dash"):
+            if (FIXTURES / folder / rel).is_file():
+                return self._send_fixture(Path(folder) / rel)
+        self.send_error(404, "File not found")
+        return None
+
+    def end_headers(self) -> None:
+        if getattr(self, "_no_store", False):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def _send_fixture(self, relative: Path):  # noqa: ANN201
+        """Serve a file from the fixtures dir with a generic content type."""
+        target = (FIXTURES / relative).resolve()
+        if not str(target).startswith(str(FIXTURES.resolve())) or not target.is_file():
+            self.send_error(404, "File not found")
+            return None
+        data = target.read_bytes()
+        self.send_response(200)
+        # Extension-less player-API responses: never a mpegurl/dash+xml type,
+        # so only URL sniffing can classify them. Not cached: sniffed requests
+        # must actually hit the network for webRequest to see them.
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        return _BytesReader(data)
+
     def log_message(self, *args):  # noqa: ANN002, ANN003
         pass  # keep test output clean
+
+
+class _BytesReader:
+    """File-like wrapper over in-memory bytes (API-style responses)."""
+
+    def __init__(self, data: bytes):
+        self._buf = data
+        self._pos = 0
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            n = len(self._buf) - self._pos
+        chunk = self._buf[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        pass
 
 
 class _LimitedReader:

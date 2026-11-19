@@ -59,31 +59,43 @@ def chrome_running() -> bool:
     return "chrome.exe" in out.lower()
 
 
-def find_snatcher_ext_id(ctx) -> str | None:
-    """Locate the extension id via raw CDP targets + the popup page.
+def registered_extension_ids(profile_path: Path) -> list[str]:
+    """Unpacked extension ids from the profile's Preferences file."""
+    try:
+        prefs = json.loads((profile_path / "Preferences").read_text("utf-8", errors="ignore"))
+        return list((prefs.get("extensions", {}).get("settings", {}) or {}).keys())
+    except Exception:
+        return []
 
-    (ctx.service_workers is empty for headful persistent contexts — the
-    workers exist as CDP targets but Playwright doesn't track them there.
-    Manifest fetches from web pages are CORS-blocked, so the popup page is
-    used to identify the extension: only Video Snatcher serves it.)
+
+def find_snatcher_ext_id(ctx, candidate_ids: list[str] | None = None) -> str | None:
+    """Locate the extension by opening candidate popup pages.
+
+    A pre-registered MV3 extension's service worker does NOT auto-start at
+    browser launch (no onInstalled), so CDP service-worker targets are an
+    unreliable signal here — but opening the popup identifies the extension
+    AND wakes its service worker. Candidates come from the profile's
+    Preferences and/or live CDP targets.
     """
     probe = ctx.pages[0] if ctx.pages else ctx.new_page()
     cdp = ctx.new_cdp_session(probe)
+    tried: set[str] = set(candidate_ids or [])
     deadline = time.time() + 30
     while time.time() < deadline:
-        targets = cdp.send("Target.getTargets").get("targetInfos", [])
-        for t in targets:
+        ids = list(tried)
+        for t in cdp.send("Target.getTargets").get("targetInfos", []):
             url = t.get("url", "")
-            if t.get("type") != "service_worker" or not url.startswith("chrome-extension://"):
-                continue
-            ext_id = url.split("/")[2]
+            if url.startswith("chrome-extension://") and url.split("/")[2] not in tried:
+                ids.append(url.split("/")[2])
+        for ext_id in ids:
+            tried.add(ext_id)
             try:
                 probe.goto(f"chrome-extension://{ext_id}/popup/popup.html?tabId=1", timeout=5000)
                 if "Video Snatcher" in (probe.title() or ""):
                     return ext_id
             except Exception:
                 continue  # not our extension (no popup page)
-        time.sleep(0.5)
+        time.sleep(1)
     return None
 
 
@@ -100,8 +112,8 @@ def wait_complete(api, count: int = 1, timeout_s: float = 60.0) -> list[dict]:
     raise SystemExit("download did not complete in time")
 
 
-def run_scenarios(ctx, base_url: str, strict_names: bool) -> bool:
-    ext_id = find_snatcher_ext_id(ctx)
+def run_scenarios(ctx, base_url: str, strict_names: bool, candidate_ids: list[str] | None = None) -> bool:
+    ext_id = find_snatcher_ext_id(ctx, candidate_ids)
     if ext_id is None:
         print("FAIL  Video Snatcher not found "
               "(for --real: load dist/ manually via chrome://extensions first)")
@@ -198,11 +210,18 @@ def main() -> None:
                     raise SystemExit("Chrome is running — close it first.")
                 profile_dir = find_profile_dir()
                 print(f"using profile {PROFILE_NAME!r} = {profile_dir}")
+                # Chrome silently IGNORES --remote-debugging-port when the
+                # user-data-dir is the default one (explicit flag or not), so
+                # clone the test profile to a temp user-data-dir. Unpacked
+                # extension registration survives the copy (we probe the
+                # popup pages directly instead of waiting for the SW).
                 tmp_ud = Path(os.environ["TEMP"]) / f"vs-realchrome-{os.getpid()}"
                 if tmp_ud.exists():
                     shutil.rmtree(tmp_ud)
                 shutil.copytree(USER_DATA / profile_dir, tmp_ud / profile_dir)
                 shutil.copy(USER_DATA / "Local State", tmp_ud / "Local State")
+                candidates = registered_extension_ids(tmp_ud / profile_dir)
+                print(f"registered extensions in clone: {candidates}")
                 chrome = subprocess.Popen(
                     [
                         str(CHROME),
@@ -216,8 +235,25 @@ def main() -> None:
                     ]
                 )
                 try:
-                    browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG_PORT}")
-                    ok = run_scenarios(browser.contexts[0], base_url, strict_names=True)
+                    # Chrome (with the profile's extension) takes a few
+                    # seconds to open the debug port — retry until it does.
+                    browser = None
+                    deadline = time.time() + 45
+                    while time.time() < deadline and browser is None:
+                        if chrome.poll() is not None:
+                            raise SystemExit(
+                                f"Chrome exited early (code {chrome.returncode}) — "
+                                "is the cloned profile intact?"
+                            )
+                        try:
+                            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG_PORT}")
+                        except Exception:
+                            time.sleep(1)
+                    if browser is None:
+                        raise SystemExit(f"could not connect to Chrome on :{DEBUG_PORT}")
+                    ok = run_scenarios(
+                        browser.contexts[0], base_url, strict_names=True, candidate_ids=candidates
+                    )
                 finally:
                     chrome.terminate()
                     shutil.rmtree(tmp_ud, ignore_errors=True)
