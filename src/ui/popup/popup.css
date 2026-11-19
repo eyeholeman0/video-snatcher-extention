@@ -101,13 +101,37 @@ select {
   color: var(--fg);
 }
 
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.link-btn {
+  border: none;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  padding: 2px 4px;
+}
+
 .media-card {
   background: var(--card);
   border-radius: var(--radius);
   padding: 10px;
   margin-bottom: 8px;
   display: grid;
-  gap: 8px;
+  grid-template-columns: 112px 1fr;
+  gap: 4px 10px;
+}
+
+.media-info {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  min-width: 0;
 }
 
 .media-title {
@@ -120,6 +144,66 @@ select {
 .media-host {
   color: var(--muted);
   font-size: 11px;
+}
+
+.media-meta {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.media-card .actions {
+  grid-column: 1 / -1;
+}
+
+.media-card select {
+  grid-column: 1 / -1;
+}
+
+.thumb {
+  position: relative;
+  width: 112px;
+  height: 63px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #000;
+  cursor: pointer;
+}
+
+.thumb img,
+.thumb video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.thumb .placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 18px;
+  background: var(--card);
+}
+
+.thumb .preview-badge {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  font-size: 9px;
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  border-radius: 3px;
+  padding: 1px 4px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.thumb:hover .preview-badge {
+  opacity: 1;
 }
 
 .badge {

@@ -8,10 +8,13 @@ import type { SwToUi, UiToSw, OffscreenToSw } from "../shared/messages.ts";
 import type { DownloadJob, MediaRecord, UiState } from "../shared/types.ts";
 import { downloader } from "./downloader.ts";
 import { history } from "./history.ts";
+import { PreviewManager } from "./previews.ts";
 import { registry } from "./registry.ts";
 import { settings } from "./settings.ts";
 
 type UiMessage = UiToSw | OffscreenToSw;
+
+const previews = new PreviewManager();
 
 export function startRouter(): void {
   chrome.runtime.onMessage.addListener((message: UiMessage, _sender, sendResponse) => {
@@ -67,6 +70,23 @@ async function dispatch(message: UiMessage): Promise<SwToUi | void> {
     }
     case "ui:getHistory":
       return { type: "sw:history", payload: { entries: await history.all() } };
+    case "ui:requestPreview": {
+      const media = await registry.findAnywhere(message.payload.mediaId);
+      if (media && media.kind !== "progressive") await previews.request(media);
+      return;
+    }
+    case "ui:releasePreview":
+      await previews.release(message.payload.mediaId);
+      return;
+    case "ui:clearMedia": {
+      // The popup names its tab explicitly — "the active tab" is wrong when
+      // the popup itself is the active tab (popup opened as a page/tab).
+      const tabId = message.payload.tabId ?? (await buildUiState()).activeTabId;
+      if (tabId !== null) {
+        await registry.keepOnly(tabId, activeDownloadMediaIds());
+      }
+      return;
+    }
     case "ui:clearHistory":
       await history.clear();
       return { type: "sw:history", payload: { entries: await history.all() } };
@@ -84,9 +104,25 @@ async function dispatch(message: UiMessage): Promise<SwToUi | void> {
       await broadcastState();
       return;
 
+    case "engine:previewResult":
+    case "engine:previewError":
+      await previews.handleEngineMessage(message);
+      return;
+
     default:
       return;
   }
+}
+
+/** Media ids with queued/running downloads (never auto-cleared). */
+export function activeDownloadMediaIds(): Set<string> {
+  const active = new Set<string>();
+  for (const job of downloader.jobs()) {
+    if (job.status === "queued" || job.status === "downloading" || job.status === "finalizing") {
+      active.add(job.mediaId);
+    }
+  }
+  return active;
 }
 
 export async function buildUiState(tabId?: number): Promise<UiState> {
@@ -95,7 +131,9 @@ export async function buildUiState(tabId?: number): Promise<UiState> {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     activeTabId = tab?.id ?? null;
   }
-  const media: MediaRecord[] = activeTabId !== null ? await registry.forTab(activeTabId) : [];
+  // All tabs' records (each carries tabId): every open popup filters to the
+  // tab it shows, and broadcasts must serve popups targeting other tabs.
+  const media: MediaRecord[] = await registry.all();
   const jobs: DownloadJob[] = downloader.jobs();
   return { activeTabId, media, jobs, settings: await settings.get() };
 }

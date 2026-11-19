@@ -52,7 +52,13 @@
       </label>
     </section>
 
-    <main id="media-list" aria-live="polite"></main>
+    <section id="media-section">
+      <div class="section-head">
+        <h2>Detected media</h2>
+        <button id="clear-media" class="link-btn" hidden>Clear</button>
+      </div>
+      <main id="media-list" aria-live="polite"></main>
+    </section>
 
     <section id="empty-state" hidden>
       <p>No media detected on this page yet.</p>

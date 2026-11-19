@@ -18,6 +18,10 @@ import { byId, clear, el } from "../shared/dom.ts";
 
 let state: UiState | null = null;
 let historyEntries: HistoryEntry[] = [];
+/** mediaId → hover-preview clip blob URL (from the engine). */
+const previews = new Map<string, string>();
+/** mediaIds we already asked a preview for. */
+const previewRequested = new Set<string>();
 
 const HISTORY_PREVIEW_LIMIT = 15;
 
@@ -27,19 +31,32 @@ async function main(): Promise<void> {
     if (message.type === "sw:state") {
       state = message.payload;
       render();
+    } else if (message.type === "sw:preview") {
+      if (message.payload.url) {
+        previews.set(message.payload.mediaId, message.payload.url);
+      } else {
+        // Clip failed or was released upstream — drop the (possibly
+        // revoked) URL and allow a fresh request on the next hover.
+        previews.delete(message.payload.mediaId);
+        previewRequested.delete(message.payload.mediaId);
+      }
+      render();
+    }
+  });
+  window.addEventListener("beforeunload", () => {
+    for (const mediaId of previewRequested) {
+      void send({ type: "ui:releasePreview", payload: { mediaId } });
     }
   });
   await refresh();
 }
 
 async function refresh(): Promise<void> {
-  // ?tabId=N override: lets tests target a specific tab (in real use the
-  // popup always shows the active tab).
-  const tabIdParam = new URLSearchParams(location.search).get("tabId");
+  const tabId = targetTabId();
   const [stateRes, historyRes] = await Promise.all([
     send({
       type: "ui:getState",
-      payload: { tabId: tabIdParam ? Number(tabIdParam) : undefined },
+      payload: { tabId: tabId ?? undefined },
     }),
     send({ type: "ui:getHistory", payload: {} }),
   ]);
@@ -48,8 +65,46 @@ async function refresh(): Promise<void> {
   render();
 }
 
-function send(message: UiToSw): Promise<SwToUi | void> {
-  return chrome.runtime.sendMessage(message);
+/**
+ * Tab this popup shows: an explicit ?tabId=N (popup opened as a page/tab —
+ * also what the e2e tests use), otherwise the browser's active tab.
+ */
+function targetTabId(): number | null {
+  const param = new URLSearchParams(location.search).get("tabId");
+  return param ? Number(param) : null;
+}
+
+/** State media covers all tabs; show only this popup's tab. */
+function visibleMedia(): MediaRecord[] {
+  const tabId = targetTabId() ?? state?.activeTabId ?? null;
+  if (tabId === null) return [];
+  return (state?.media ?? []).filter((m) => m.tabId === tabId);
+}
+
+/**
+ * Message send that never rejects: MV3 sendMessage throws
+ * "Receiving end does not exist" while the service worker cold-starts (or
+ * restarts), and an unhandled rejection here is what chrome://extensions
+ * reports as an extension error. One retry covers the cold-start race.
+ */
+async function send(message: UiToSw): Promise<SwToUi | void> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await chrome.runtime.sendMessage(message);
+    } catch (err) {
+      if (attempt === 1) {
+        console.warn("[video-snatcher] message failed", message.type, err);
+        return undefined;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+  return undefined;
+}
+
+/** Log-and-continue for floating UI actions (never surface as errors). */
+function reportUiError(err: unknown): void {
+  console.warn("[video-snatcher] ui action failed", err);
 }
 
 // ── rendering ────────────────────────────────────────────────────────────
@@ -65,12 +120,23 @@ function render(): void {
 function renderMedia(): void {
   const list = byId("media-list");
   clear(list);
-  const media = state?.media ?? [];
+  const media = visibleMedia();
   byId("empty-state").hidden = media.length > 0;
+  byId("clear-media").hidden = media.length === 0;
 
   for (const item of media) {
     list.append(mediaCard(item));
   }
+}
+
+/** e.g. "0:42 · 12.3 MB · 1280x720" (missing parts omitted). */
+function metaLine(item: MediaRecord): string {
+  const parts = [
+    item.duration ? formatDuration(item.duration) : "",
+    item.size ? formatBytes(item.size) : "",
+    item.width && item.height ? `${item.width}x${item.height}` : "",
+  ].filter(Boolean);
+  return parts.join(" · ");
 }
 
 function mediaCard(item: MediaRecord): HTMLElement {
@@ -89,14 +155,20 @@ function mediaCard(item: MediaRecord): HTMLElement {
 
   return el(
     "div",
-    { class: "media-card" },
+    { class: "media-card", "data-media-id": item.id },
+    thumbBlock(item),
     el(
       "div",
-      {},
-      el("span", { class: "badge" }, item.kind),
-      drmNote,
+      { class: "media-info" },
+      el(
+        "div",
+        {},
+        el("span", { class: "badge" }, item.kind),
+        drmNote,
+      ),
       el("div", { class: "media-title", title: item.title }, item.title),
-      el("div", { class: "media-host" }, host, item.duration ? ` · ${formatDuration(item.duration)}` : ""),
+      el("div", { class: "media-host" }, host),
+      metaLine(item) ? el("div", { class: "media-meta" }, metaLine(item)) : null,
     ),
     select,
     el(
@@ -110,7 +182,7 @@ function mediaCard(item: MediaRecord): HTMLElement {
           onclick: () =>
             void startDownload(item, select.value, {
               subtitleIds: item.subtitles.map((s) => s.id),
-            }),
+            }).catch(reportUiError),
         },
         "Download",
       ),
@@ -119,7 +191,7 @@ function mediaCard(item: MediaRecord): HTMLElement {
         {
           class: "secondary",
           disabled: item.hasDrm,
-          onclick: () => void startDownload(item, select.value, { audioOnly: true }),
+          onclick: () => void startDownload(item, select.value, { audioOnly: true }).catch(reportUiError),
         },
         "Audio",
       ),
@@ -127,11 +199,77 @@ function mediaCard(item: MediaRecord): HTMLElement {
         "button",
         {
           class: "secondary",
-          onclick: () => void send({ type: "ui:dismissMedia", payload: { mediaId: item.id } }).then(refresh),
+          onclick: () => void send({ type: "ui:dismissMedia", payload: { mediaId: item.id } }).then(refresh).catch(reportUiError),
         },
         "Dismiss",
       ),
     ),
+  );
+}
+
+/**
+ * Thumbnail + hover preview:
+ * - progressive files stream directly into a <video> (first frame shown as
+ *   the thumbnail; hover plays);
+ * - HLS/DASH need a short engine-cut clip, requested on first hover.
+ */
+function thumbBlock(item: MediaRecord): HTMLElement {
+  const clipUrl = previews.get(item.id);
+  const badge = el("div", { class: "preview-badge" }, item.kind === "progressive" ? "▶ preview" : "hover to preview");
+
+  const videoSrc = item.kind === "progressive"
+    ? (preferredVariant(item)?.url ?? item.masterUrl)
+    : clipUrl;
+
+  if (videoSrc) {
+    const video = el("video", {
+      src: videoSrc,
+      muted: true,
+      loop: true,
+      playsinline: true,
+      preload: "metadata",
+      onloadedmetadata: () => {
+        // Seek a hair in so the first frame renders as the thumbnail.
+        (video as HTMLVideoElement).currentTime = 0.1;
+      },
+    }) as HTMLVideoElement;
+    return el(
+      "div",
+      {
+        class: "thumb",
+        onmouseenter: () => {
+          badge.textContent = "⏸ pause";
+          void video.play().catch(() => undefined);
+        },
+        onmouseleave: () => {
+          badge.textContent = "▶ preview";
+          video.pause();
+          if (video.readyState >= 1) video.currentTime = 0.1;
+        },
+      },
+      video,
+      badge,
+    );
+  }
+
+  // No clip yet: static thumbnail or placeholder; ask for a clip on hover.
+  const img = item.thumbnailUrl
+    ? el("img", { src: item.thumbnailUrl, alt: "" })
+    : el("div", { class: "placeholder" }, "▶");
+  return el(
+    "div",
+    {
+      class: "thumb",
+      onmouseenter: () => {
+        if (!previewRequested.has(item.id)) {
+          previewRequested.add(item.id);
+          badge.textContent = "loading…";
+          void send({ type: "ui:requestPreview", payload: { mediaId: item.id } });
+        }
+      },
+    },
+    img,
+    badge,
   );
 }
 
@@ -205,7 +343,7 @@ function jobRow(job: DownloadJob): HTMLElement {
           "button",
           {
             class: "secondary",
-            onclick: () => void send({ type: "ui:cancelJob", payload: { jobId: job.id } }).then(refresh),
+            onclick: () => void send({ type: "ui:cancelJob", payload: { jobId: job.id } }).then(refresh).catch(reportUiError),
           },
           "Cancel",
         ),
@@ -230,7 +368,7 @@ function wireSettings(): void {
   });
 
   const patch = (partial: Partial<Settings>) => {
-    void send({ type: "ui:updateSettings", payload: partial }).then(refresh);
+    void send({ type: "ui:updateSettings", payload: partial }).then(refresh).catch(reportUiError);
   };
 
   byId<HTMLSelectElement>("setting-quality").addEventListener("change", (ev) =>
@@ -260,7 +398,13 @@ function wireSettings(): void {
     void send({ type: "ui:clearHistory", payload: {} }).then(() => {
       historyEntries = [];
       render();
-    });
+    }).catch(reportUiError);
+  });
+
+  byId("clear-media").addEventListener("click", () => {
+    void send({ type: "ui:clearMedia", payload: { tabId: targetTabId() ?? undefined } })
+      .then(refresh)
+      .catch(reportUiError);
   });
 }
 
@@ -281,4 +425,4 @@ function hostname(url: string): string {
   }
 }
 
-void main();
+void main().catch(reportUiError);
