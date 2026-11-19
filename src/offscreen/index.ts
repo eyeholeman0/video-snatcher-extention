@@ -20,7 +20,9 @@ chrome.runtime.onMessage.addListener(
     if (
       message.type === "engine:run" ||
       message.type === "engine:abort" ||
-      message.type === "engine:cleanup"
+      message.type === "engine:cleanup" ||
+      message.type === "engine:preview" ||
+      message.type === "engine:releasePreview"
     ) {
       worker.postMessage(message);
     }

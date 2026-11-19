@@ -7,11 +7,14 @@
 import type { EngineProgress, OffscreenToSw, SwToOffscreen } from "../shared/messages.ts";
 import * as opfs from "../shared/opfs.ts";
 import { isAbort } from "./fetcher.ts";
+import { previewJobId, runPreview } from "./preview.ts";
 import { runDownload } from "./run.ts";
 
 const controllers = new Map<string, AbortController>();
 /** jobId → blob URLs we created (only we can revoke them). */
 const blobUrls = new Map<string, string[]>();
+/** previewId → clip blob URL (revoked on release or worker shutdown). */
+const previewUrls = new Map<string, string>();
 
 self.addEventListener("message", (event: MessageEvent<SwToOffscreen>) => {
   const message = event.data;
@@ -32,6 +35,41 @@ self.addEventListener("message", (event: MessageEvent<SwToOffscreen>) => {
       for (const url of blobUrls.get(jobId) ?? []) URL.revokeObjectURL(url);
       blobUrls.delete(jobId);
       void opfs.removeJob(jobId);
+      break;
+    }
+    case "engine:preview": {
+      const { request } = message.payload;
+      void runPreview(request, new AbortController().signal)
+        .then(async (clipName) => {
+          const file = await opfs.openFile(previewJobId(request.previewId), clipName);
+          const blobUrl = URL.createObjectURL(file);
+          previewUrls.set(request.previewId, blobUrl);
+          post({
+            type: "engine:previewResult",
+            payload: { previewId: request.previewId, mediaId: request.mediaId, blobUrl },
+          });
+        })
+        .catch((err) => {
+          post({
+            type: "engine:previewError",
+            payload: {
+              previewId: request.previewId,
+              mediaId: request.mediaId,
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+          void opfs.removeJob(previewJobId(request.previewId));
+        });
+      break;
+    }
+    case "engine:releasePreview": {
+      const { previewId } = message.payload;
+      const url = previewUrls.get(previewId);
+      if (url) {
+        URL.revokeObjectURL(url);
+        previewUrls.delete(previewId);
+      }
+      void opfs.removeJob(previewJobId(previewId));
       break;
     }
     case "engine:ping":

@@ -36,12 +36,21 @@ export type UiToSw =
   | {
       type: "ui:deleteFile";
       payload: { entryId: string };
-    };
+    }
+  | { type: "ui:requestPreview"; payload: { mediaId: string } }
+  | { type: "ui:releasePreview"; payload: { mediaId: string } }
+  /** Clear the detected-media list; `tabId` targets the popup's tab. */
+  | { type: "ui:clearMedia"; payload: { tabId?: number } };
 
 /** Messages the service worker broadcasts (or replies) to the UI. */
 export type SwToUi =
   | { type: "sw:state"; payload: UiState }
   | { type: "sw:history"; payload: { entries: HistoryEntry[] } }
+  | {
+      /** Short hover-preview clip, or null when unavailable. */
+      type: "sw:preview";
+      payload: { mediaId: string; url: string | null };
+    }
   | { type: "sw:error"; payload: { message: string } };
 
 /** Service worker → offscreen document. */
@@ -56,6 +65,8 @@ export type SwToOffscreen =
     }
   | { type: "engine:abort"; payload: { jobId: string } }
   | { type: "engine:cleanup"; payload: { jobId: string } }
+  | { type: "engine:preview"; payload: { request: PreviewRequest } }
+  | { type: "engine:releasePreview"; payload: { previewId: string } }
   | { type: "engine:ping"; payload: Record<string, never> };
 
 /** One finished output file of a job (main media or subtitle sidecar). */
@@ -70,6 +81,17 @@ export interface EngineOutput {
   blobUrl: string;
 }
 
+/** A short hover-preview clip request (HLS/DASH only). */
+export interface PreviewRequest {
+  previewId: string;
+  mediaId: string;
+  mediaKind: "hls" | "dash";
+  masterUrl: string;
+  variantUrl: string;
+  representationId?: string;
+  headers: Record<string, string>;
+}
+
 /** Offscreen document → service worker. */
 export type OffscreenToSw =
   | { type: "engine:progress"; payload: { jobId: string; progress: EngineProgress } }
@@ -78,6 +100,14 @@ export type OffscreenToSw =
       payload: { jobId: string; outputs: EngineOutput[] };
     }
   | { type: "engine:error"; payload: { jobId: string; message: string } }
+  | {
+      type: "engine:previewResult";
+      payload: { previewId: string; mediaId: string; blobUrl: string };
+    }
+  | {
+      type: "engine:previewError";
+      payload: { previewId: string; mediaId: string; message: string };
+    }
   | { type: "engine:pong"; payload: Record<string, never> };
 
 export interface EngineProgress {

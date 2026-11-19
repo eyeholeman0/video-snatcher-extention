@@ -1,5 +1,5 @@
 /**
- * Remux finalizer backed by a custom libav.js (ffmpeg-wasm) variant.
+ * Remux engine backed by a custom libav.js (ffmpeg-wasm) variant.
  *
  * The variant is built from github.com/Yahweasel/libav.js (see
  * tools/build-engine.sh) and vendored as (versioned names, normalized to
@@ -14,7 +14,7 @@
  * so memory stays O(chunk) even for multi-GB files.
  *
  * If the vendor files are absent (engine not built yet), remuxAvailable()
- * returns false and the caller falls back to passthrough.
+ * returns false and callers fall back to passthrough.
  */
 
 import type { EngineSource } from "../shared/messages.ts";
@@ -73,6 +73,61 @@ function resolveFactory(mod: Record<string, unknown>): LibavFactory {
   throw new Error("unrecognized libav.js module shape");
 }
 
+/**
+ * Run one ffmpeg invocation with files from an OPFS job directory wired as
+ * block devices. Returns false when the engine is not installed.
+ */
+export async function withLibavIo(
+  dir: FileSystemDirectoryHandle,
+  inputNames: string[],
+  outputName: string,
+  run: (libav: Libav) => Promise<number>,
+): Promise<boolean> {
+  const factory = await loadFactory();
+  if (!factory) return false;
+
+  const libav = await factory({ noworker: true, wasmurl: WASM_URL });
+  const openHandles: FileSystemSyncAccessHandle[] = [];
+
+  try {
+    const readers = new Map<string, FileSystemSyncAccessHandle>();
+    libav.onblockread = async (devName, pos, len) => {
+      const dev = readers.get(devName);
+      if (!dev) throw new Error(`no block reader for ${devName}`);
+      const buf = new Uint8Array(len);
+      const bytesRead = dev.read(buf, { at: pos });
+      await libav.ff_block_reader_dev_send(devName, pos, buf.subarray(0, bytesRead));
+    };
+    for (const name of inputNames) {
+      const sync = await openSync(dir, name);
+      openHandles.push(sync);
+      readers.set(name, sync);
+      await libav.mkblockreaderdev(name, sync.getSize());
+    }
+
+    const outSync = await openSync(dir, outputName, true);
+    openHandles.push(outSync);
+    await libav.mkwriterdev(outputName);
+    libav.onwrite = (_name, pos, data) => {
+      outSync.write(data, { at: pos });
+    };
+
+    const code = await run(libav);
+    if (code !== 0) throw new Error(`ffmpeg exited with code ${code}`);
+    return true;
+  } finally {
+    libav.onwrite = null;
+    libav.onblockread = null;
+    for (const handle of openHandles) {
+      try {
+        handle.close();
+      } catch {
+        /* already closed */
+      }
+    }
+  }
+}
+
 export interface RemuxRequest {
   jobId: string;
   source: EngineSource;
@@ -98,53 +153,15 @@ export async function finalizeRemux(req: RemuxRequest): Promise<OutputFile[] | n
     ? `${source.basename}.mp3`
     : `${source.basename}.${outputContainer(source)}`;
 
-  const libav = await factory({ noworker: true, wasmurl: WASM_URL });
   const dir = await opfs.jobDir(jobId);
-  const openHandles: FileSystemSyncAccessHandle[] = [];
-
-  try {
-    // Input device(s) → OPFS sync handles (positional reads, no buffering).
-    const readers = new Map<string, FileSystemSyncAccessHandle>();
-    libav.onblockread = async (devName, pos, len) => {
-      const dev = readers.get(devName);
-      if (!dev) throw new Error(`no block reader for ${devName}`);
-      const buf = new Uint8Array(len);
-      const read = dev.read(buf, { at: pos });
-      await libav.ff_block_reader_dev_send(devName, pos, buf.subarray(0, read));
-    };
-    for (const name of [req.rawName, req.audioRawName]) {
-      if (!name) continue;
-      const sync = await openSync(dir, name);
-      openHandles.push(sync);
-      readers.set(name, sync);
-      await libav.mkblockreaderdev(name, sync.getSize());
-    }
-
-    // Output device → positional writes (mp4 moov seek-back needs them).
-    const outSync = await openSync(dir, filename, true);
-    openHandles.push(outSync);
-    await libav.mkwriterdev(filename);
-    libav.onwrite = (_name, pos, data) => {
-      outSync.write(data, { at: pos });
-    };
-
-    const code = await libav.ffmpeg(...buildFfmpegArgs(req, filename));
-    if (code !== 0) throw new Error(`ffmpeg exited with code ${code}`);
-  } finally {
-    libav.onwrite = null;
-    libav.onblockread = null;
-    for (const handle of openHandles) {
-      try {
-        handle.close();
-      } catch {
-        /* already closed */
-      }
-    }
-  }
+  const inputs = [req.rawName, req.audioRawName].filter((n): n is string => !!n);
+  await withLibavIo(dir, inputs, filename, (libav) =>
+    libav.ffmpeg(...buildFfmpegArgs(req, filename)),
+  );
 
   // Drop raw inputs; subtitle sidecars are delivered alongside the media.
-  for (const name of [req.rawName, req.audioRawName]) {
-    if (name) await dir.removeEntry(name).catch(() => undefined);
+  for (const name of inputs) {
+    await dir.removeEntry(name).catch(() => undefined);
   }
   return [{ opfsPath: `${jobId}/${filename}`, filename }, ...req.subtitleFiles];
 }
