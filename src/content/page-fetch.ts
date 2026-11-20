@@ -13,7 +13,7 @@
  * engine worker, which writes the OPFS output as usual.
  */
 
-import type { CsToExtension, SwToCs } from "../shared/messages.ts";
+import type { CsToExtension, FetchTextReply, SwToCs } from "../shared/messages.ts";
 import { contentRangeTotal } from "../shared/util.ts";
 
 /** Binary bytes per chunk message (≈11 MiB of base64 — under the 64 MiB cap). */
@@ -46,6 +46,27 @@ chrome.runtime.onMessage.addListener((message: SwToCs, _sender, sendResponse) =>
       sendResponse({ ok: true });
       fetches.get(message.payload.jobId)?.abort();
       return;
+    case "page:fetchText": {
+      const { url, headers } = message.payload;
+      // Async reply: the body comes back on this same channel, fetched with
+      // the page's own identity (anti-leech hosts block extension fetches).
+      void (async () => {
+        try {
+          const response = await fetch(url, { headers, credentials: "include" });
+          if (!response.ok && response.status !== 206) {
+            sendResponse({ ok: false, error: `HTTP ${response.status}` } satisfies FetchTextReply);
+            return;
+          }
+          sendResponse({ ok: true, text: await response.text() } satisfies FetchTextReply);
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          } satisfies FetchTextReply);
+        }
+      })();
+      return true; // keep the reply channel open for the async fetch
+    }
   }
 });
 

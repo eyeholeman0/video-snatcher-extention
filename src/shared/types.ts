@@ -74,6 +74,9 @@ export interface MediaRecord {
   /** DRM detected → refuse to download. */
   hasDrm: boolean;
   detectedAt: number;
+  /** Last time the sniffer saw this URL — eviction/TTL freshness (a playing
+   *  video keeps getting re-seen; one-shot ad clips do not). */
+  lastSeenAt?: number;
   /**
    * Request headers captured from the network sniff, replayed onto engine
    * fetches via declarativeNetRequest (Cookie/Referer/Origin/UA) and fetch()

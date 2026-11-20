@@ -8,6 +8,7 @@ import type { MediaKind } from "../shared/types.ts";
 import { contentRangeTotal } from "../shared/util.ts";
 import { headerCapture } from "./headers.ts";
 import { detectMedia, type DetectionCandidate } from "./detector.ts";
+import { logDetection } from "./log.ts";
 import { registry } from "./registry.ts";
 
 const OBSERVED_TYPES: chrome.webRequest.ResourceType[] = [
@@ -55,8 +56,39 @@ export function startSniffer(): void {
       // (Content-Range total) or every small window gets noise-gated away.
       const rangeHeader = getHeader(details.responseHeaders, "content-range");
       const totalSize = contentRangeTotal(rangeHeader) ?? contentLength;
-      const kind = classify(details.url, contentType, details.type, totalSize, rangeHeader !== undefined);
-      if (!kind) return;
+      const verdict = classifyWithReason(
+        details.url,
+        contentType,
+        details.type,
+        totalSize,
+        rangeHeader !== undefined,
+      );
+      if (!verdict.kind) {
+        // A request the browser itself played is never noise: a rejection here
+        // is exactly the "video plays but nothing is detected" failure mode.
+        if (details.type === "media") {
+          logDetection(
+            "sniff:rejected-played-media",
+            {
+              url: details.url,
+              contentType,
+              totalSize,
+              ranged: rangeHeader !== undefined,
+              reason: verdict.reason,
+            },
+            "warn",
+          );
+        }
+        return;
+      }
+      const kind = verdict.kind;
+      logDetection("sniff:accepted", {
+        url: details.url,
+        kind,
+        reason: verdict.reason,
+        resourceType: details.type,
+        totalSize,
+      });
       // Captured synchronously at sniff time: detection below is async and
       // must not outlive the page it saw the request on.
       const sniffGeneration = registry.generation(details.tabId);
@@ -114,6 +146,12 @@ async function resolveTabId(tabId: number, initiator?: string): Promise<number |
   }
 }
 
+export interface ClassifyVerdict {
+  kind: MediaKind | null;
+  /** Why — surfaced in the detection log ("why is nothing detected?"). */
+  reason: string;
+}
+
 export function classify(
   url: string,
   contentType: string | undefined,
@@ -122,12 +160,22 @@ export function classify(
   /** True when the response carried a Content-Range header (206 windowing). */
   ranged = false,
 ): MediaKind | null {
+  return classifyWithReason(url, contentType, resourceType, contentLength, ranged).kind;
+}
+
+export function classifyWithReason(
+  url: string,
+  contentType: string | undefined,
+  resourceType: string,
+  contentLength: number,
+  ranged = false,
+): ClassifyVerdict {
   const path = safePath(url);
   const type = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
 
   // Animated images (GIF/GIFV/AVIF stickers) are noise on real pages.
   if (type.startsWith("image/") || type === "video/gif" || /\.(gif|gifv)$/i.test(path)) {
-    return null;
+    return { kind: null, reason: "image noise" };
   }
 
   // Known media files: stream segments (handled below) or progressive files.
@@ -140,20 +188,28 @@ export function classify(
   // extension-less API URLs (?format=m3u8, /api/hls, …) served with generic
   // content types — that is exactly how Video Download Helper catches them.
   // The token must be delimited, so …/dash-cam-footage.jpg is not a manifest.
-  if (type.includes("mpegurl")) return "hls";
-  if (type.includes("dash")) return "dash";
+  if (type.includes("mpegurl")) return { kind: "hls", reason: "manifest content-type" };
+  if (type.includes("dash")) return { kind: "dash", reason: "manifest content-type" };
   if (!isMediaFile) {
-    if (/(^|[/?&=.])(m3u8|mpegurl|hls)([/?&=.#]|$)/i.test(url)) return "hls";
-    if (/(^|[/?&=.])(mpd|dash)([/?&=.#]|$)/i.test(url)) return "dash";
+    if (/(^|[/?&=.])(m3u8|mpegurl|hls)([/?&=.#]|$)/i.test(url)) {
+      return { kind: "hls", reason: "manifest URL hint" };
+    }
+    if (/(^|[/?&=.])(mpd|dash)([/?&=.#]|$)/i.test(url)) {
+      return { kind: "dash", reason: "manifest URL hint" };
+    }
   }
 
   // Segmented sub-resources of a stream we already track via the manifest.
-  if (SEGMENT_EXT.test(path) && resourceType !== "media") return null;
+  if (SEGMENT_EXT.test(path) && resourceType !== "media") {
+    return { kind: null, reason: "stream segment sub-resource" };
+  }
 
   // A windowed (Content-Range) transfer of a large body is media by
   // overwhelming likelihood — file-host MSE feeders serve it from opaque
   // extension-less URLs with generic content types and no query hints.
-  if (ranged && contentLength >= MIN_PROGRESSIVE_BYTES) return "progressive";
+  if (ranged && contentLength >= MIN_PROGRESSIVE_BYTES) {
+    return { kind: "progressive", reason: "large ranged transfer" };
+  }
 
   const looksProgressive =
     type.startsWith("video/") ||
@@ -163,17 +219,19 @@ export function classify(
     PROGRESSIVE_MIME_HINT.test(url) ||
     resourceType === "media";
 
-  if (!looksProgressive) return null;
+  if (!looksProgressive) return { kind: null, reason: "no media signals" };
 
   // Size gate: ad pixels, tracking clips, tiny GIF-like previews and
   // autocomplete thumbnails never make the list. Unknown length (chunked
   // streams) is only accepted when the browser itself plays the URL.
   if (contentLength > 0) {
-    if (contentLength < MIN_PROGRESSIVE_BYTES) return null;
+    if (contentLength < MIN_PROGRESSIVE_BYTES) {
+      return { kind: null, reason: `below ${MIN_PROGRESSIVE_BYTES}B size gate` };
+    }
   } else if (resourceType !== "media") {
-    return null;
+    return { kind: null, reason: "unknown length on a non-media request" };
   }
-  return "progressive";
+  return { kind: "progressive", reason: "progressive media signals" };
 }
 
 function getHeader(

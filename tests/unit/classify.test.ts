@@ -1,7 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { classify } from "../../src/background/sniffer.ts";
+import { classify, classifyWithReason } from "../../src/background/sniffer.ts";
 import { contentRangeTotal } from "../../src/shared/util.ts";
+
+test("classifyWithReason explains its verdicts (detection log)", () => {
+  const tiny = classifyWithReason("https://x/thumb.mp4", "video/mp4", "xmlhttprequest", 20_000);
+  assert.equal(tiny.kind, null);
+  assert.match(tiny.reason, /size gate/);
+
+  // A URL the browser itself plays is accepted even with no URL/mime hints.
+  const played = classifyWithReason(
+    "https://x/token?x=1",
+    "application/octet-stream",
+    "media",
+    0,
+  );
+  assert.equal(played.kind, "progressive");
+  assert.match(played.reason, /progressive/);
+
+  const seg = classifyWithReason("https://x/hls/seg001.ts", "video/mp2t", "xmlhttprequest", 300_000);
+  assert.equal(seg.kind, null);
+  assert.match(seg.reason, /segment/);
+});
 
 test("classifies HLS by content-type and by URL", () => {
   assert.equal(classify("https://x/a.bin", "application/vnd.apple.mpegurl", "xmlhttprequest", 0), "hls");

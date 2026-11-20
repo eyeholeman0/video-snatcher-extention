@@ -2,10 +2,19 @@
  * Detector: turns sniffed URL candidates into MediaRecords.
  * Fetches + parses HLS/DASH manifests, builds variant lists, registers
  * results in the MediaRegistry (with child/parent dedup).
+ *
+ * Hostile-host rules: manifest fetches try the hosting frame's content
+ * script first (page identity — cookies/referer/Sec-Fetch-* come naturally
+ * and anti-leech CDNs cannot tell it from playback), fall back to a raw
+ * extension fetch with replayed headers, and as a last resort register a
+ * bare record pointing at the master URL — a listed-but-unparsed stream is
+ * still downloadable (the engine follows one master level itself) and is
+ * strictly better than an invisible one.
  */
 
 import { parseM3u8, type HlsMasterPlaylist, type HlsMediaPlaylist } from "../shared/m3u8.ts";
 import { parseMpd, type DashMpd, type DashRepresentation } from "../shared/mpd.ts";
+import type { FetchTextReply, SwToCs } from "../shared/messages.ts";
 import type {
   AudioRendition,
   MediaKind,
@@ -15,6 +24,7 @@ import type {
 } from "../shared/types.ts";
 import { hashString } from "../shared/util.ts";
 import { installReplayRules, splitHeaders } from "./headers.ts";
+import { logDetection } from "./log.ts";
 import { grabPageMetadata } from "./metadata.ts";
 import { registry } from "./registry.ts";
 
@@ -34,6 +44,20 @@ export interface DetectionCandidate {
 /** Avoid re-fetching the same manifest repeatedly (SPA loops, retries). */
 const recent = new Map<string, number>();
 const RECENT_TTL_MS = 60_000;
+/** Page-identity manifest fetch budget before falling back to raw fetch. */
+const PAGE_FETCH_TIMEOUT_MS = 8_000;
+
+/**
+ * Forget a tab's recent-detection marks (called when its detection session
+ * starts over): media already playing on the surviving page must be able to
+ * re-register immediately instead of waiting out the dedup TTL.
+ */
+export function clearRecentForTab(tabId: number): void {
+  const prefix = `${tabId}|`;
+  for (const key of recent.keys()) {
+    if (key.startsWith(prefix)) recent.delete(key);
+  }
+}
 
 export async function detectMedia(candidate: DetectionCandidate): Promise<void> {
   const canonical = canonicalUrl(candidate.url);
@@ -52,22 +76,81 @@ export async function detectMedia(candidate: DetectionCandidate): Promise<void> 
       candidate.kind === "progressive"
         ? await buildProgressiveRecord(candidate, id)
         : await buildManifestRecord(candidate, id);
-    if (!record) return;
 
-    await registerWithDedup(record, candidate.generation);
+    const registered = await registerWithDedup(record, candidate.generation);
+    if (!registered) {
+      // Stale run (the tab moved on): release the mark so a sniff on the
+      // page the tab is on now can retry instead of eating the TTL window.
+      recent.delete(recentKey);
+      return;
+    }
+    logDetection("detect:registered", {
+      id,
+      url: candidate.url,
+      kind: record.kind,
+      variants: record.variants.length,
+    });
+    // Metadata is best-effort enrichment AFTER the record is safe in the
+    // registry — it must never delay or break the detection itself.
+    void enrichAfterRegister(record, candidate);
   } catch (err) {
-    // Detection is best-effort: a failed manifest fetch must never break
-    // the sniffer. Log and move on.
-    console.debug(`[video-snatcher] detection failed for ${candidate.url}`, err);
+    recent.delete(recentKey);
+    logDetection(
+      "detect:failed",
+      { url: candidate.url, error: err instanceof Error ? err.message : String(err) },
+      "warn",
+    );
+  }
+}
+
+/** Post-registration metadata (page DOM + HLS duration probe). */
+async function enrichAfterRegister(
+  record: MediaRecord,
+  candidate: DetectionCandidate,
+): Promise<void> {
+  try {
+    const meta = await grabPageMetadata(record.tabId, record.masterUrl);
+    const probed =
+      record.kind === "hls" && !meta?.duration
+        ? await probeHlsDuration(record, candidate)
+        : undefined;
+    const enriched: MediaRecord = {
+      ...record,
+      duration: record.duration ?? meta?.duration ?? probed,
+      width: record.width ?? meta?.width,
+      height: record.height ?? meta?.height,
+      thumbnailUrl: record.thumbnailUrl ?? meta?.poster ?? meta?.ogImage,
+    };
+    if (
+      enriched.duration === record.duration &&
+      enriched.width === record.width &&
+      enriched.height === record.height &&
+      enriched.thumbnailUrl === record.thumbnailUrl
+    ) {
+      return;
+    }
+    // Same generation gate as the original registration: enrichment must not
+    // outlive the page that produced it.
+    await registry.add(enriched, candidate.generation);
+    logDetection("detect:enriched", {
+      id: record.id,
+      duration: enriched.duration,
+      width: enriched.width,
+      height: enriched.height,
+    });
+  } catch (err) {
+    logDetection(
+      "detect:enrich-failed",
+      { id: record.id, error: err instanceof Error ? err.message : String(err) },
+    );
   }
 }
 
 async function buildProgressiveRecord(
   candidate: DetectionCandidate,
   id: string,
-): Promise<MediaRecord | null> {
+): Promise<MediaRecord> {
   const container = containerFromUrl(candidate.url);
-  const meta = await grabPageMetadata(candidate.tabId, candidate.url);
   return {
     id,
     kind: "progressive",
@@ -86,11 +169,7 @@ async function buildProgressiveRecord(
       },
     ],
     subtitles: [],
-    duration: meta?.duration,
     size: candidate.size,
-    width: meta?.width,
-    height: meta?.height,
-    thumbnailUrl: meta?.poster ?? meta?.ogImage,
     hasDrm: false,
     detectedAt: Date.now(),
     requestHeaders: candidate.requestHeaders,
@@ -100,28 +179,120 @@ async function buildProgressiveRecord(
 async function buildManifestRecord(
   candidate: DetectionCandidate,
   id: string,
-): Promise<MediaRecord | null> {
-  const { fetchHeaders, dnrHeaders } = splitHeaders(candidate.requestHeaders);
-  const cleanup = await installReplayRules([candidate.url], dnrHeaders);
-  let text: string;
-  try {
-    const response = await fetch(candidate.url, {
-      headers: fetchHeaders,
-      credentials: "include",
-    });
-    if (!response.ok) return null;
-    text = await response.text();
-  } finally {
-    await cleanup();
-  }
-
+): Promise<MediaRecord> {
   const pageUrl = await pageUrlForTab(candidate.tabId);
   const title = await titleForTab(candidate.tabId, candidate.url);
 
-  if (candidate.kind === "hls") {
-    return buildHlsRecord(candidate, id, text, pageUrl, title);
+  const text = await fetchTextHybrid(candidate.url, candidate);
+  if (!text) {
+    logDetection("detect:manifest-unfetchable", { url: candidate.url }, "warn");
+    return bareManifestRecord(candidate, id, pageUrl, title);
   }
-  return buildDashRecord(candidate, id, text, pageUrl, title);
+
+  try {
+    if (candidate.kind === "hls") {
+      return buildHlsRecord(candidate, id, text, pageUrl, title);
+    }
+    return buildDashRecord(candidate, id, text, pageUrl, title);
+  } catch (err) {
+    logDetection(
+      "detect:manifest-parse-failed",
+      { url: candidate.url, error: err instanceof Error ? err.message : String(err) },
+      "warn",
+    );
+    return bareManifestRecord(candidate, id, pageUrl, title);
+  }
+}
+
+/**
+ * The manifest itself could not be fetched (or parsed): keep a minimal record
+ * with one variant pointing at the master URL. Downloads still work — the
+ * engine follows one master level itself — and a later successful parse of
+ * the same URL replaces this record (same id) with the full variant list.
+ */
+function bareManifestRecord(
+  candidate: DetectionCandidate,
+  id: string,
+  pageUrl: string,
+  title: string,
+): MediaRecord {
+  return {
+    id,
+    kind: candidate.kind === "dash" ? "dash" : "hls",
+    masterUrl: candidate.url,
+    tabId: candidate.tabId,
+    frameId: candidate.frameId,
+    pageUrl,
+    title,
+    variants: [{ id: `${id}_v0`, label: "default", kind: "muxed", url: candidate.url }],
+    subtitles: [],
+    hasDrm: false,
+    detectedAt: Date.now(),
+    requestHeaders: candidate.requestHeaders,
+  };
+}
+
+/**
+ * Manifest text with the page's own identity first — anti-leech hosts block
+ * extension-flavored requests, and the page fetch carries cookies, referer
+ * and Sec-Fetch-* naturally. Falls back to the raw extension fetch (with
+ * DNR-replayed forbidden headers); returns null when both are refused.
+ */
+async function fetchTextHybrid(url: string, candidate: DetectionCandidate): Promise<string | null> {
+  const { fetchHeaders, dnrHeaders } = splitHeaders(candidate.requestHeaders);
+
+  if (candidate.frameId !== undefined && candidate.frameId >= 0) {
+    try {
+      const reply = (await withTimeout(
+        chrome.tabs.sendMessage(
+          candidate.tabId,
+          {
+            type: "page:fetchText",
+            payload: { url, headers: fetchHeaders },
+          } satisfies SwToCs,
+          { frameId: candidate.frameId },
+        ),
+        PAGE_FETCH_TIMEOUT_MS,
+      )) as FetchTextReply | undefined;
+      if (reply?.ok === true) {
+        logDetection("detect:manifest-fetched", { url, via: "page" });
+        return reply.text;
+      }
+      logDetection("detect:manifest-page-fetch-failed", {
+        url,
+        error: reply && reply.ok === false ? reply.error : "no content-script ack",
+      });
+    } catch (err) {
+      logDetection("detect:manifest-page-fetch-failed", {
+        url,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const cleanup = await installReplayRules([url], dnrHeaders);
+  try {
+    const response = await fetch(url, { headers: fetchHeaders, credentials: "include" });
+    if (!response.ok) {
+      logDetection(
+        "detect:manifest-raw-fetch-failed",
+        { url, status: response.status },
+        "warn",
+      );
+      return null;
+    }
+    logDetection("detect:manifest-fetched", { url, via: "raw" });
+    return await response.text();
+  } catch (err) {
+    logDetection(
+      "detect:manifest-raw-fetch-failed",
+      { url, error: err instanceof Error ? err.message : String(err) },
+      "warn",
+    );
+    return null;
+  } finally {
+    await cleanup();
+  }
 }
 
 async function buildHlsRecord(
@@ -130,9 +301,8 @@ async function buildHlsRecord(
   text: string,
   pageUrl: string,
   title: string,
-): Promise<MediaRecord | null> {
+): Promise<MediaRecord> {
   const playlist = parseM3u8(text, candidate.url);
-  const meta = await grabPageMetadata(candidate.tabId, candidate.url);
   const base: Omit<MediaRecord, "variants" | "subtitles" | "kind"> = {
     id,
     masterUrl: candidate.url,
@@ -140,7 +310,6 @@ async function buildHlsRecord(
     frameId: candidate.frameId,
     pageUrl,
     title,
-    thumbnailUrl: meta?.poster ?? meta?.ogImage,
     hasDrm: false,
     detectedAt: Date.now(),
     requestHeaders: candidate.requestHeaders,
@@ -153,7 +322,6 @@ async function buildHlsRecord(
       variants: variantsFromMaster(playlist, id),
       subtitles: subtitlesFromHls(playlist),
       audioRenditions: audioFromHls(playlist),
-      duration: await probeHlsDuration(candidate, playlist),
     };
   }
   return {
@@ -225,9 +393,8 @@ async function buildDashRecord(
   text: string,
   pageUrl: string,
   title: string,
-): Promise<MediaRecord | null> {
+): Promise<MediaRecord> {
   const mpd = parseMpd(text, candidate.url);
-  const meta = await grabPageMetadata(candidate.tabId, candidate.url);
   return {
     id,
     kind: "dash",
@@ -243,7 +410,6 @@ async function buildDashRecord(
       url: s.url,
       format: s.format,
     })),
-    thumbnailUrl: meta?.poster ?? meta?.ogImage,
     hasDrm: mpd.hasDrm === true,
     detectedAt: Date.now(),
     requestHeaders: candidate.requestHeaders,
@@ -284,23 +450,31 @@ function repUrl(rep: DashRepresentation): string {
  *  - a media playlist that is a variant of an already-known master is skipped;
  *  - registering a master evicts child records that match its variants;
  *  - records whose tab navigated away mid-detection are dropped.
+ * Returns false only for the stale (navigated-away) case, so the caller can
+ * release its dedup mark and retry on a later sniff.
  */
-async function registerWithDedup(record: MediaRecord, generation: number): Promise<void> {
+async function registerWithDedup(record: MediaRecord, generation: number): Promise<boolean> {
   // Stale check FIRST: this run may have started before the tab navigated,
   // and it must not delete fresh records from the page the tab is on now.
-  if (generation !== registry.generation(record.tabId)) return;
+  if (generation !== registry.generation(record.tabId)) {
+    logDetection("detect:dropped-stale", { id: record.id, url: record.masterUrl });
+    return false;
+  }
   const siblings = await registry.forTab(record.tabId);
   const variantUrls = new Set(record.variants.map((v) => v.url));
 
   if (record.kind === "hls" && siblings.some((s) => s.variants.some((v) => v.url === record.masterUrl))) {
-    return; // child playlist of a known master
+    logDetection("detect:skipped-child-playlist", { url: record.masterUrl });
+    return true; // child playlist of a known master
   }
   for (const sibling of siblings) {
     if (sibling.id !== record.id && variantUrls.has(sibling.masterUrl)) {
       await registry.remove(record.tabId, sibling.id);
+      logDetection("detect:evicted-child-record", { id: sibling.id, url: sibling.masterUrl });
     }
   }
   await registry.add(record, generation);
+  return true;
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────
@@ -316,16 +490,15 @@ function totalDuration(playlist: HlsMediaPlaylist): number | undefined {
  * failures leave duration undefined.
  */
 async function probeHlsDuration(
+  record: MediaRecord,
   candidate: DetectionCandidate,
-  master: HlsMasterPlaylist,
 ): Promise<number | undefined> {
-  const variant = master.variants[master.variants.length - 1] ?? master.variants[0];
+  const variant = record.variants[record.variants.length - 1] ?? record.variants[0];
   if (!variant) return undefined;
   try {
-    const { fetchHeaders } = splitHeaders(candidate.requestHeaders);
-    const response = await fetch(variant.url, { headers: fetchHeaders, credentials: "include" });
-    if (!response.ok) return undefined;
-    return totalDuration(parseM3u8(await response.text(), variant.url) as HlsMediaPlaylist);
+    const text = await fetchTextHybrid(variant.url, candidate);
+    if (!text) return undefined;
+    return totalDuration(parseM3u8(text, variant.url) as HlsMediaPlaylist);
   } catch {
     return undefined;
   }
@@ -373,6 +546,22 @@ function canonicalUrl(url: string): string {
   } catch {
     return url;
   }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`page fetch timed out after ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 async function pageUrlForTab(tabId: number): Promise<string> {

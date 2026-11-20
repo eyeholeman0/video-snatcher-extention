@@ -7,11 +7,12 @@
  */
 
 import type { MediaRecord } from "../shared/types.ts";
+import { logDetection } from "./log.ts";
 
 const STORAGE_KEY = "media_registry";
 /** Real pages accumulate ad/GIF noise — keep the list short and current. */
 const MAX_PER_TAB = 12;
-/** Entries older than this are dropped (unless part of an active job). */
+/** Entries not re-seen within this are dropped (unless part of an active job). */
 const ENTRY_TTL_MS = 30 * 60 * 1000;
 
 export class MediaRegistry {
@@ -86,6 +87,9 @@ export class MediaRegistry {
       // Keep the earliest detection + first non-empty title.
       detectedAt: existing?.detectedAt ?? record.detectedAt,
       title: existing?.title || record.title,
+      // Freshness: a playing video is re-seen by the sniffer, one-shot ad
+      // clips are not — eviction must prefer the stale noise.
+      lastSeenAt: Date.now(),
     });
     this.#prune(tab);
     await this.#persist();
@@ -114,16 +118,26 @@ export class MediaRegistry {
   /** TTL + cap eviction, skipping media referenced by active jobs. */
   #prune(tab: Map<string, MediaRecord>): void {
     const now = Date.now();
+    // Freshness = last-seen (records persisted before v1.1.1 have only detectedAt).
+    const seen = (r: MediaRecord) => r.lastSeenAt ?? r.detectedAt;
     for (const [id, rec] of tab) {
       if (this.#protected.has(id)) continue;
-      if (now - rec.detectedAt > ENTRY_TTL_MS) tab.delete(id);
+      if (now - seen(rec) > ENTRY_TTL_MS) {
+        tab.delete(id);
+        logDetection("registry:expired", { id, title: rec.title });
+      }
     }
     while (tab.size > MAX_PER_TAB) {
       const victim = [...tab.values()]
         .filter((r) => !this.#protected.has(r.id))
-        .sort((a, b) => a.detectedAt - b.detectedAt)[0];
+        .sort((a, b) => seen(a) - seen(b))[0];
       if (!victim) break;
       tab.delete(victim.id);
+      logDetection("registry:evicted", {
+        id: victim.id,
+        title: victim.title,
+        maxPerTab: MAX_PER_TAB,
+      });
     }
   }
 

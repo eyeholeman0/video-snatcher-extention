@@ -89,7 +89,17 @@ export type SwToCs =
       type: "page:fetch";
       payload: { jobId: string; url: string; headers: Record<string, string> };
     }
-  | { type: "page:abort"; payload: { jobId: string } };
+  | { type: "page:abort"; payload: { jobId: string } }
+  | {
+      /** Small page-identity GET whose body comes back as text (manifests). */
+      type: "page:fetchText";
+      payload: { url: string; headers: Record<string, string> };
+    };
+
+/** Reply to SwToCs page:fetchText. Explicit ok: a swallowed message is not a reply. */
+export type FetchTextReply =
+  | { ok: true; text: string }
+  | { ok: false; error: string };
 
 /**
  * Content script → extension. Chunks are base64 because Chrome extension
