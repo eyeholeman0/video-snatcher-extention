@@ -4,9 +4,14 @@
  * workers). Messages use the shared Envelope shape from shared/messages.ts.
  */
 
-import type { EngineProgress, OffscreenToSw, SwToOffscreen } from "../shared/messages.ts";
+import type {
+  EngineProgress,
+  OffscreenToSw,
+  OffscreenToWorker,
+  SwToOffscreen,
+} from "../shared/messages.ts";
 import * as opfs from "../shared/opfs.ts";
-import { isAbort } from "./fetcher.ts";
+import { ChunkPipe, isAbort } from "./fetcher.ts";
 import { previewJobId, runPreview } from "./preview.ts";
 import { runDownload } from "./run.ts";
 
@@ -15,17 +20,35 @@ const controllers = new Map<string, AbortController>();
 const blobUrls = new Map<string, string[]>();
 /** previewId → clip blob URL (revoked on release or worker shutdown). */
 const previewUrls = new Map<string, string>();
+/** jobId → page-transport chunk pipe (fed by the offscreen relay). */
+const pagePipes = new Map<string, ChunkPipe>();
 
-self.addEventListener("message", (event: MessageEvent<SwToOffscreen>) => {
+self.addEventListener("message", (event: MessageEvent<OffscreenToWorker>) => {
   const message = event.data;
   switch (message.type) {
     case "engine:run": {
       const { job, source } = message.payload;
       const controller = new AbortController();
       controllers.set(job.id, controller);
-      void run(job.id, source, controller.signal);
+      // The pipe must exist before the first chunk arrives; messages are
+      // FIFO, and the SW sends page:fetch only after this run message.
+      const pipe = source.viaPage ? new ChunkPipe() : undefined;
+      if (pipe) pagePipes.set(job.id, pipe);
+      void run(job.id, source, controller.signal, pipe);
       break;
     }
+    case "engine:chunkMeta":
+      pagePipes.get(message.payload.jobId)?.meta(message.payload.total);
+      break;
+    case "engine:chunk":
+      pagePipes.get(message.payload.jobId)?.push(message.payload.bytes);
+      break;
+    case "engine:chunkEnd":
+      pagePipes.get(message.payload.jobId)?.end();
+      break;
+    case "engine:chunkError":
+      pagePipes.get(message.payload.jobId)?.fail(message.payload.message);
+      break;
     case "engine:abort": {
       controllers.get(message.payload.jobId)?.abort();
       break;
@@ -82,6 +105,7 @@ async function run(
   jobId: string,
   source: Parameters<typeof runDownload>[1],
   signal: AbortSignal,
+  pagePipe?: ChunkPipe,
 ): Promise<void> {
   let lastReport = 0;
   /** Bytes/time of the previous report tick, for speed computation. */
@@ -119,7 +143,7 @@ async function run(
         };
         post({ type: "engine:progress", payload: { jobId, progress } });
       },
-    });
+    }, pagePipe);
     // blob URLs can only be created outside service workers, so the worker
     // creates them and the SW hands them to chrome.downloads.
     const outputs = [];
@@ -148,6 +172,7 @@ async function run(
     });
   } finally {
     controllers.delete(jobId);
+    pagePipes.delete(jobId);
   }
 }
 

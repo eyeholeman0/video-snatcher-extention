@@ -52,6 +52,11 @@ export interface MediaRecord {
   masterUrl: string;
   /** Tab where the media was detected. */
   tabId: number;
+  /**
+   * Frame that played the media (webRequest frameId). Page-identity
+   * downloads route their fetch through this frame's content script.
+   */
+  frameId?: number;
   pageUrl: string;
   title: string;
   variants: MediaVariant[];

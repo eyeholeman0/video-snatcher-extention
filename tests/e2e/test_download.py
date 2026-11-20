@@ -67,6 +67,43 @@ def test_download_progressive(page, fixture_server, service_worker, ext_id):
     assert page.locator(".history-name").first.text_content() == saved.name
 
 
+def test_download_via_page_context(page, context, fixture_server, service_worker, ext_id):
+    """Download while the media page stays open: the body streams through the
+    hosting frame's content script with the page's own identity (the point of
+    the page transport). The popup runs in a SECOND tab so this tab is never
+    navigated away (popup-as-tab navigation kills the media page and its
+    content script — see wait_for_media). The short download wait enforces
+    the fast path: a broken relay would burn 60s in the engine's stall
+    watchdog before the fallback even starts."""
+    page.goto(f"{fixture_server}/pages/progressive.html")
+    tab_id = tab_id_for(page, service_worker)
+
+    # Wait for detection WITHOUT opening the popup on this tab.
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        reg = service_worker.evaluate("chrome.storage.session.get('media_registry')")
+        if any(t == tab_id and ms for t, ms in reg.get("media_registry") or []):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("media was never detected")
+
+    with context.expect_page() as popup_info:
+        service_worker.evaluate(
+            "([ext, tab]) => chrome.tabs.create({url: `chrome-extension://${ext}/popup/popup.html?tabId=${tab}`})",
+            [ext_id, tab_id],
+        )
+    popup = popup_info.value
+    popup.locator(".media-card").first.wait_for(state="attached", timeout=10_000)
+    popup.locator(".media-card button.primary").first.click()
+
+    item = wait_for_downloads(service_worker, timeout_ms=15_000)[0]
+    saved = Path(item["filename"])
+    assert saved.exists(), f"missing {saved}"
+    assert_av_media(saved)
+    popup.close()
+
+
 def test_download_hls(page, fixture_server, service_worker, ext_id):
     page.goto(f"{fixture_server}/pages/hls.html")
     tab_id = tab_id_for(page, service_worker)

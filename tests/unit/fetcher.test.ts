@@ -121,3 +121,64 @@ test("gives up after the retry budget", async () => {
   assert.equal(calls, 2, "one attempt + one retry");
   assert.equal(writer.text(), "");
 });
+
+// ── page transport ──────────────────────────────────────────────────────
+
+import { appendPageStream, ChunkPipe, PageFetchUnavailable } from "../../src/engine/fetcher.ts";
+
+function streamOpts(): FetchToWriterOptions {
+  return { headers: {}, signal: new AbortController().signal, bytesBefore: 0 };
+}
+
+test("ChunkPipe delivers chunks in order and reports end", async () => {
+  const pipe = new ChunkPipe();
+  pipe.meta(4);
+  pipe.push(new Uint8Array([1, 2]));
+  pipe.push(new Uint8Array([3, 4]));
+  pipe.end();
+  assert.equal(pipe.total, 4);
+  assert.deepEqual(await pipe.next(), new Uint8Array([1, 2]));
+  assert.deepEqual(await pipe.next(), new Uint8Array([3, 4]));
+  assert.equal(await pipe.next(), null);
+});
+
+test("ChunkPipe wakes a parked waiter on failure", async () => {
+  const pipe = new ChunkPipe();
+  const waiting = pipe.next();
+  pipe.fail("frame gone");
+  await assert.rejects(waiting, /frame gone/);
+});
+
+test("appendPageStream writes chunks and reports byte progress", async () => {
+  const pipe = new ChunkPipe();
+  pipe.meta(4);
+  pipe.push(new Uint8Array([1, 2]));
+  pipe.push(new Uint8Array([3, 4]));
+  pipe.end();
+  const writer = fakeWriter();
+  const seen: number[] = [];
+  const written = await appendPageStream(writer, {
+    ...streamOpts(),
+    onProgress: (p) => seen.push(p.bytesDone),
+  }, pipe);
+  assert.equal(written, 4);
+  assert.equal(writer.chunks.length, 2);
+  assert.deepEqual(seen, [2, 4]);
+});
+
+test("appendPageStream signals fallback when the stream dies empty", async () => {
+  const dead = new ChunkPipe();
+  dead.fail("CORS refused");
+  await assert.rejects(appendPageStream(fakeWriter(), streamOpts(), dead), PageFetchUnavailable);
+
+  const empty = new ChunkPipe();
+  empty.end();
+  await assert.rejects(appendPageStream(fakeWriter(), streamOpts(), empty), PageFetchUnavailable);
+});
+
+test("appendPageStream does not fall back after the first byte", async () => {
+  const pipe = new ChunkPipe();
+  pipe.push(new Uint8Array([1]));
+  pipe.fail("mid-stream death");
+  await assert.rejects(appendPageStream(fakeWriter(), streamOpts(), pipe), /mid-stream death/);
+});

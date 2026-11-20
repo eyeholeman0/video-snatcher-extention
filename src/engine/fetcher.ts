@@ -105,6 +105,131 @@ async function fetchOnce(
   return written;
 }
 
+// ── page transport ───────────────────────────────────────────────────────
+
+/**
+ * Thrown when a page-transport stream failed before delivering any bytes —
+ * the caller may fall back to a regular fetch without corrupting the output.
+ */
+export class PageFetchUnavailable extends Error {}
+
+/** No chunk/meta/end/fail message for this long = the hosting frame is gone. */
+const PAGE_STALL_MS = 60_000;
+
+/**
+ * One-shot byte pipe for page-transport downloads: the offscreen relay
+ * pushes decoded chunks (in arrival order), the fetch phase pulls them.
+ * Any activity resets the stall clock used by appendPageStream.
+ */
+export class ChunkPipe {
+  #chunks: Uint8Array[] = [];
+  #ended = false;
+  #error: Error | null = null;
+  #notify: (() => void) | null = null;
+  total?: number;
+
+  meta(total?: number): void {
+    if (total && total > 0) this.total = total;
+  }
+
+  push(bytes: Uint8Array): void {
+    this.#chunks.push(bytes);
+    this.#wake();
+  }
+
+  end(): void {
+    this.#ended = true;
+    this.#wake();
+  }
+
+  fail(message: string): void {
+    this.#error = new Error(message);
+    this.#wake();
+  }
+
+  /** Next chunk, or null at end of stream. Throws the fail() error. */
+  async next(): Promise<Uint8Array | null> {
+    for (;;) {
+      const chunk = this.#chunks.shift();
+      if (chunk) return chunk;
+      if (this.#error) throw this.#error;
+      if (this.#ended) return null;
+      await new Promise<void>((resolve) => {
+        this.#notify = resolve;
+      });
+      this.#notify = null;
+    }
+  }
+
+  #wake(): void {
+    const notify = this.#notify;
+    if (notify) {
+      this.#notify = null;
+      notify();
+    }
+  }
+}
+
+/**
+ * Append a page-transport chunk stream to `writer`. Throws
+ * PageFetchUnavailable when the stream died empty (frame gone, CORS, HTTP
+ * error) — the caller falls back to a regular fetch; anything after the
+ * first byte is a hard error (no mid-file transport switch).
+ */
+export async function appendPageStream(
+  writer: OpfsWriter,
+  opts: FetchToWriterOptions,
+  pipe: ChunkPipe,
+): Promise<number> {
+  let written = 0;
+  try {
+    for (;;) {
+      const chunk = await nextWithStallWatch(pipe, opts.signal);
+      if (chunk === null) break;
+      await writer.write(chunk);
+      written += chunk.byteLength;
+      opts.onProgress?.({
+        bytesDone: opts.bytesBefore + written,
+        bytesTotal: pipe.total ?? opts.bytesTotal,
+      });
+    }
+    if (written === 0) throw new PageFetchUnavailable("empty page stream");
+    return written;
+  } catch (err) {
+    if (isAbort(err)) throw err;
+    if (written === 0) throw new PageFetchUnavailable(err instanceof Error ? err.message : String(err));
+    throw err;
+  }
+}
+
+function nextWithStallWatch(pipe: ChunkPipe, signal: AbortSignal): Promise<Uint8Array | null> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`page stream stalled for ${PAGE_STALL_MS / 1000}s (hosting frame closed?)`));
+    }, PAGE_STALL_MS);
+    const onAbort = () => {
+      cleanup();
+      reject(abortError());
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    pipe.next().then(
+      (chunk) => {
+        cleanup();
+        resolve(chunk);
+      },
+      (err) => {
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 /** Fetch a text resource (manifests, playlists, AES keys use fetchBytes). */
 export async function fetchText(
   url: string,

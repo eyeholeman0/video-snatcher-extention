@@ -65,7 +65,42 @@ export type SwToOffscreen =
   | { type: "engine:cleanup"; payload: { jobId: string } }
   | { type: "engine:preview"; payload: { request: PreviewRequest } }
   | { type: "engine:releasePreview"; payload: { previewId: string } }
-  | { type: "engine:ping"; payload: Record<string, never> };
+  | { type: "engine:ping"; payload: Record<string, never> }
+  /** Page-transport start failed (frame gone): fail its pipe → engine falls back. */
+  | { type: "engine:chunkError"; payload: { jobId: string; message: string } };
+
+/**
+ * Page-transport chunk relay (offscreen → engine worker). The content
+ * script fetched these bytes with the hosting page's identity; the offscreen
+ * document base64-decodes them and forwards the raw bytes for OPFS writing.
+ */
+export type EngineChunkMessage =
+  | { type: "engine:chunkMeta"; payload: { jobId: string; total?: number } }
+  | { type: "engine:chunk"; payload: { jobId: string; bytes: Uint8Array } }
+  | { type: "engine:chunkEnd"; payload: { jobId: string } }
+  | { type: "engine:chunkError"; payload: { jobId: string; message: string } };
+
+/** Everything the engine worker can receive over postMessage. */
+export type OffscreenToWorker = SwToOffscreen | EngineChunkMessage;
+
+/** Service worker → content script (page-identity fetch control). */
+export type SwToCs =
+  | {
+      type: "page:fetch";
+      payload: { jobId: string; url: string; headers: Record<string, string> };
+    }
+  | { type: "page:abort"; payload: { jobId: string } };
+
+/**
+ * Content script → extension. Chunks are base64 because Chrome extension
+ * messaging is JSON-only (no ArrayBuffer/Blob payloads). Each chunk message
+ * is acked before the next is sent (stop-and-wait: ordered, back-pressured).
+ */
+export type CsToExtension =
+  | { type: "page:meta"; payload: { jobId: string; total?: number } }
+  | { type: "page:chunk"; payload: { jobId: string; b64: string } }
+  | { type: "page:end"; payload: { jobId: string } }
+  | { type: "page:error"; payload: { jobId: string; message: string } };
 
 /** One finished output file of a job (main media or subtitle sidecar). */
 export interface EngineOutput {
@@ -137,6 +172,12 @@ export interface EngineSource {
   duration?: number;
   container: "mp4" | "mkv" | "auto";
   audioOnly: boolean;
+  /**
+   * Progressive only: the body arrives as page-transport chunks (fetched by
+   * the hosting frame's content script) instead of the engine's own fetch.
+   * The engine falls back to a normal fetch when no chunks arrive.
+   */
+  viaPage?: boolean;
 }
 
 /** Any message on any hop. */
@@ -144,4 +185,7 @@ export type AnyMessage =
   | UiToSw
   | SwToUi
   | SwToOffscreen
-  | OffscreenToSw;
+  | OffscreenToSw
+  | SwToCs
+  | CsToExtension
+  | EngineChunkMessage;

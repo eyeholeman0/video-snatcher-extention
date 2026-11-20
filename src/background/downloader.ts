@@ -17,6 +17,7 @@ import type {
   EngineProgress,
   EngineSource,
   OffscreenToSw,
+  SwToCs,
   SwToOffscreen,
 } from "../shared/messages.ts";
 import { deriveBasename, sanitizeFilename } from "../shared/filename.ts";
@@ -45,6 +46,8 @@ export class DownloadManager {
   #pendingOutputs = new Map<string, number>();
   /** Per-job DNR replay-rule cleanup, released when the job ends. */
   #ruleCleanups = new Map<string, () => Promise<void>>();
+  /** Jobs whose body is being fetched by the hosting page's content script. */
+  #pageFetches = new Map<string, { tabId: number; frameId: number }>();
   #listeners = new Set<() => void>();
 
   onChange(listener: () => void): () => void {
@@ -127,6 +130,7 @@ export class DownloadManager {
     // The engine reports nothing back for an abort (it exits silently), so
     // the job is finalized right here. If a result/error message was already
     // in flight, its terminal handling is idempotent with this one.
+    await this.#stopPageFetch(jobId);
     await sendToOffscreen({ type: "engine:abort", payload: { jobId } }).catch(() => undefined);
     if (job.status === "finalizing") {
       // Outputs are already with chrome.downloads — stop them and forget
@@ -194,6 +198,7 @@ export class DownloadManager {
       }
       case "engine:error": {
         const job = this.#jobs.get(message.payload.jobId);
+        await this.#stopPageFetch(message.payload.jobId);
         if (!job) {
           // An empty job id means the engine worker itself died (see
           // offscreen/index.ts): nothing will report back for the jobs it was
@@ -221,6 +226,8 @@ export class DownloadManager {
       case "engine:result": {
         const job = this.#jobs.get(message.payload.jobId);
         if (!job) return;
+        // The body stream is finished (or never ran) — drop the routing entry.
+        this.#pageFetches.delete(job.id);
         if (job.status === "canceled") {
           await this.#releaseRules(job.id);
           await this.#cleanupEngine(job.id);
@@ -302,7 +309,66 @@ export class DownloadManager {
     ].filter((u): u is string => !!u);
     this.#ruleCleanups.set(job.id, await installReplayRules(replayUrls, dnrHeaders));
 
-    await sendToOffscreen({ type: "engine:run", payload: { job, source } });
+    // Page-identity transport for progressive media: the frame that played
+    // the video fetches it (anti-leech hosts block extension-flavored
+    // requests). The engine falls back to its own fetch when no bytes land.
+    const viaPage =
+      source.mediaKind === "progressive" && media.frameId !== undefined;
+    await sendToOffscreen({
+      type: "engine:run",
+      payload: { job, source: viaPage ? { ...source, viaPage: true } : source },
+    });
+    if (viaPage && media.frameId !== undefined) {
+      await this.#startPageFetch(job, media.tabId, media.frameId, source);
+    }
+  }
+
+  /**
+   * Kick off the hosting frame's fetch. Must run AFTER engine:run (messages
+   * to the worker are FIFO — the chunk pipe exists before the first chunk).
+   * A failure to start fails the pipe so the engine falls back immediately.
+   */
+  async #startPageFetch(
+    job: DownloadJob,
+    tabId: number,
+    frameId: number,
+    source: EngineSource,
+  ): Promise<void> {
+    this.#pageFetches.set(job.id, { tabId, frameId });
+    try {
+      // The reply is the handler's explicit ack — a silent listener (e.g. an
+      // extension page that swallowed the message) must count as "no handler"
+      // or the chunk pipe starves until its stall watchdog.
+      const reply = (await chrome.tabs.sendMessage(
+        tabId,
+        {
+          type: "page:fetch",
+          payload: { jobId: job.id, url: source.variantUrl, headers: source.headers },
+        } satisfies SwToCs,
+        { frameId },
+      )) as { ok?: boolean } | undefined;
+      if (reply?.ok !== true) throw new Error("no page-fetch handler in the frame");
+    } catch (err) {
+      this.#pageFetches.delete(job.id);
+      await sendToOffscreen({
+        type: "engine:chunkError",
+        payload: { jobId: job.id, message: `page fetch could not start: ${String(err)}` },
+      }).catch(() => undefined);
+    }
+  }
+
+  /** Stop a job's in-flight page fetch (frame pumps until told otherwise). */
+  async #stopPageFetch(jobId: string): Promise<void> {
+    const target = this.#pageFetches.get(jobId);
+    if (!target) return;
+    this.#pageFetches.delete(jobId);
+    await chrome.tabs
+      .sendMessage(
+        target.tabId,
+        { type: "page:abort", payload: { jobId } } satisfies SwToCs,
+        { frameId: target.frameId },
+      )
+      .catch(() => undefined); // frame already gone
   }
 
   async #releaseRules(jobId: string): Promise<void> {
@@ -380,6 +446,7 @@ export class DownloadManager {
       job.error = message;
       job.finishedAt = Date.now();
       this.#activeJobs.delete(id);
+      await this.#stopPageFetch(id);
       await this.#releaseRules(id).catch(() => undefined);
       await this.#cleanupEngine(id).catch(() => undefined);
     }

@@ -24,6 +24,7 @@ const common = {
     "offscreen/offscreen": "src/offscreen/index.ts",
     "popup/popup": "src/ui/popup/popup.ts",
     "engine/worker": "src/engine/worker.ts",
+    "content/page-fetch": "src/content/page-fetch.ts",
   },
 };
 

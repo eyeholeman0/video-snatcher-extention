@@ -22,6 +22,8 @@ export interface DetectionCandidate {
   kind: MediaKind;
   url: string;
   tabId: number;
+  /** Frame that initiated the request (page-transport routing). */
+  frameId?: number;
   requestHeaders: Record<string, string>;
   /** Content-Length of the response (progressive only). */
   size?: number;
@@ -71,6 +73,7 @@ async function buildProgressiveRecord(
     kind: "progressive",
     masterUrl: candidate.url,
     tabId: candidate.tabId,
+    frameId: candidate.frameId,
     pageUrl: await pageUrlForTab(candidate.tabId),
     title: await titleForTab(candidate.tabId, candidate.url),
     variants: [
@@ -134,6 +137,7 @@ async function buildHlsRecord(
     id,
     masterUrl: candidate.url,
     tabId: candidate.tabId,
+    frameId: candidate.frameId,
     pageUrl,
     title,
     thumbnailUrl: meta?.poster ?? meta?.ogImage,

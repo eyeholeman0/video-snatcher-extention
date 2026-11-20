@@ -18,6 +18,9 @@ const previews = new PreviewManager();
 
 export function startRouter(): void {
   chrome.runtime.onMessage.addListener((message: UiMessage, _sender, sendResponse) => {
+    // Page-transport messages belong to the offscreen relay — its ack must
+    // stay the only response or the content script's stop-and-wait stalls.
+    if (message?.type?.startsWith("page:")) return;
     void dispatch(message)
       .then(sendResponse)
       .catch((err) => {

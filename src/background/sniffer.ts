@@ -5,6 +5,7 @@
  */
 
 import type { MediaKind } from "../shared/types.ts";
+import { contentRangeTotal } from "../shared/util.ts";
 import { headerCapture } from "./headers.ts";
 import { detectMedia, type DetectionCandidate } from "./detector.ts";
 import { registry } from "./registry.ts";
@@ -22,6 +23,12 @@ const MIN_PROGRESSIVE_BYTES = 512 * 1024;
 
 const SEGMENT_EXT = /\.(m4s|cmfv|cmfa|cmft|ts)$/i;
 const PROGRESSIVE_EXT = /\.(mp4|m4v|webm|mkv|mov|flv|ogv|mp3|m4a|aac|ogg|opus|wav|flac)$/i;
+// File-host players hide the file behind extension-less URLs whose only
+// media hint lives in the query (…?mime=video/mp4, …?format=mp4). Same
+// delimited-token trick as the manifest hints; the 512 KB size gate below
+// keeps API noise (…/api/video?id=1 JSON) out.
+const PROGRESSIVE_EXT_HINT = /(^|[/?&=.])(mp4|m4v|webm|mkv|mov|flv|ogv|mp3|m4a|aac|ogg|opus|wav|flac)([/?&=.#]|$)/i;
+const PROGRESSIVE_MIME_HINT = /[?&=](video|audio)\/[a-z0-9.+-]+/i;
 
 export function startSniffer(): void {
   // "extraHeaders" is required to see Cookie/Referer/Origin (and friends):
@@ -43,7 +50,12 @@ export function startSniffer(): void {
       const headers = headerCapture.take(details.requestId);
       const contentType = getHeader(details.responseHeaders, "content-type");
       const contentLength = Number(getHeader(details.responseHeaders, "content-length") ?? 0);
-      const kind = classify(details.url, contentType, details.type, contentLength);
+      // 206 range responses carry only the window size in Content-Length —
+      // file-host players stream video in windows, so gate on the file size
+      // (Content-Range total) or every small window gets noise-gated away.
+      const rangeHeader = getHeader(details.responseHeaders, "content-range");
+      const totalSize = contentRangeTotal(rangeHeader) ?? contentLength;
+      const kind = classify(details.url, contentType, details.type, totalSize, rangeHeader !== undefined);
       if (!kind) return;
       // Captured synchronously at sniff time: detection below is async and
       // must not outlive the page it saw the request on.
@@ -56,8 +68,9 @@ export function startSniffer(): void {
           kind,
           url: details.url,
           tabId,
+          frameId: details.frameId,
           requestHeaders: headers,
-          size: kind === "progressive" && contentLength > 0 ? contentLength : undefined,
+          size: kind === "progressive" && totalSize > 0 ? totalSize : undefined,
           generation: tabId === details.tabId ? sniffGeneration : registry.generation(tabId),
         } satisfies DetectionCandidate);
       })().catch((err) => console.warn("[video-snatcher] sniff handling failed", err));
@@ -106,6 +119,8 @@ export function classify(
   contentType: string | undefined,
   resourceType: string,
   contentLength: number,
+  /** True when the response carried a Content-Range header (206 windowing). */
+  ranged = false,
 ): MediaKind | null {
   const path = safePath(url);
   const type = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
@@ -135,10 +150,17 @@ export function classify(
   // Segmented sub-resources of a stream we already track via the manifest.
   if (SEGMENT_EXT.test(path) && resourceType !== "media") return null;
 
+  // A windowed (Content-Range) transfer of a large body is media by
+  // overwhelming likelihood — file-host MSE feeders serve it from opaque
+  // extension-less URLs with generic content types and no query hints.
+  if (ranged && contentLength >= MIN_PROGRESSIVE_BYTES) return "progressive";
+
   const looksProgressive =
     type.startsWith("video/") ||
     type.startsWith("audio/") ||
     PROGRESSIVE_EXT.test(path) ||
+    PROGRESSIVE_EXT_HINT.test(url) ||
+    PROGRESSIVE_MIME_HINT.test(url) ||
     resourceType === "media";
 
   if (!looksProgressive) return null;

@@ -83,3 +83,9 @@ export function jobStats(job: DownloadJob): string[] {
   }
   return parts;
 }
+
+/** File size from a Content-Range header ("bytes 0-999/12345"); undefined for "…/*". */
+export function contentRangeTotal(header: string | null | undefined): number | undefined {
+  const total = Number(header?.match(/\/(\d+)\s*$/)?.[1] ?? NaN);
+  return Number.isFinite(total) && total > 0 ? total : undefined;
+}

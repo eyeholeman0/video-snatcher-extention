@@ -14,7 +14,16 @@ import { parseM3u8, type HlsKey, type HlsMediaPlaylist, type HlsSegment } from "
 import { expandSegments, parseMpd, type DashRepresentation, type DashSegmentRef } from "../shared/mpd.ts";
 import type { EngineSource } from "../shared/messages.ts";
 import * as opfs from "../shared/opfs.ts";
-import { abortError, fetchAppend, fetchBytes, fetchText, isAbort } from "./fetcher.ts";
+import {
+  abortError,
+  appendPageStream,
+  ChunkPipe,
+  fetchAppend,
+  fetchBytes,
+  fetchText,
+  isAbort,
+  PageFetchUnavailable,
+} from "./fetcher.ts";
 import { finalizePassthrough, rawExtension, type OutputFile } from "./finalize.ts";
 import { finalizeRemux } from "./remux.ts";
 
@@ -29,6 +38,7 @@ export async function runDownload(
   source: EngineSource,
   signal: AbortSignal,
   hooks: RunHooks,
+  pagePipe?: ChunkPipe,
 ): Promise<OutputFile[]> {
   const rawName = `raw.${rawExtension(source)}`;
   // Separate-audio sources stream into a second raw file for later muxing.
@@ -41,7 +51,7 @@ export async function runDownload(
   try {
     switch (source.mediaKind) {
       case "progressive":
-        await fetchProgressive(source, writer, signal, hooks);
+        await fetchProgressive(source, writer, signal, hooks, pagePipe);
         break;
       case "hls":
         await fetchHls(source, writer, audioWriter, signal, hooks);
@@ -118,14 +128,28 @@ async function fetchProgressive(
   writer: opfs.OpfsWriter,
   signal: AbortSignal,
   hooks: RunHooks,
+  pagePipe?: ChunkPipe,
 ): Promise<void> {
-  await fetchAppend(source.variantUrl, writer, {
+  const opts = {
     headers: source.headers,
     signal,
     bytesBefore: 0,
-    onProgress: ({ bytesDone, bytesTotal }) =>
+    onProgress: ({ bytesDone, bytesTotal }: { bytesDone: number; bytesTotal?: number }) =>
       hooks.onProgress(fraction(bytesDone, bytesTotal), bytesDone, bytesTotal),
-  });
+  };
+  if (pagePipe) {
+    try {
+      await appendPageStream(writer, opts, pagePipe);
+      return;
+    } catch (err) {
+      if (isAbort(err)) throw err;
+      // shortcut: fallback only while nothing was written — a mid-stream
+      // transport switch needs Range-resume. Upgrade if that shows up.
+      if (!(err instanceof PageFetchUnavailable)) throw err;
+      console.warn("[engine] page fetch unavailable, using own fetch:", err.message);
+    }
+  }
+  await fetchAppend(source.variantUrl, writer, opts);
 }
 
 // ── HLS ──────────────────────────────────────────────────────────────────
