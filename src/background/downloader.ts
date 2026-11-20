@@ -360,6 +360,10 @@ export class DownloadManager {
    * The engine worker died: every job it was still fetching is orphaned and
    * will never report back. Fail those so their queue slots are released.
    * Jobs already handed to chrome.downloads ("finalizing") are left alone.
+   *
+   * shortcut: only a worker crash reports in — an engine message lost when
+   * the offscreen document restarts still leaves its job hanging, upgrade to
+   * a per-job watchdog if that shows up in practice.
    */
   async #failEngineOrphans(message: string): Promise<void> {
     for (const id of [...this.#activeJobs]) {
