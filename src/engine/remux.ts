@@ -13,8 +13,8 @@
  *            (positional writes handle the mp4 moov seek-back)
  * so memory stays O(chunk) even for multi-GB files.
  *
- * If the vendor files are absent (engine not built yet), remuxAvailable()
- * returns false and callers fall back to passthrough.
+ * If the vendor files are absent (engine not built yet), loadFactory()
+ * resolves to null and callers fall back to passthrough.
  */
 
 import type { EngineSource } from "../shared/messages.ts";

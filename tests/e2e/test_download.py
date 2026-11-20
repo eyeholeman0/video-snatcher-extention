@@ -21,9 +21,11 @@ from playwright.sync_api import expect
 
 from conftest import (
     assert_av_media,
+    load_slow_media,
     probe_media,
     requires_engine,
     tab_id_for,
+    trigger_download,
     wait_for_downloads,
     wait_for_media,
 )
@@ -31,12 +33,6 @@ from conftest import (
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
 pytestmark = requires_engine
-
-
-def trigger_download(page) -> None:
-    page.locator(".media-card button.primary").first.click()
-    # Job row appears in the popup.
-    page.wait_for_selector(".job", timeout=10_000)
 
 
 def wait_for_setting(service_worker, key: str, value, timeout_s: float = 5.0) -> None:
@@ -185,32 +181,7 @@ def test_clear_canceled_downloads(page, fixture_server, service_worker, ext_id):
     Also exercises the expandable settings section: it starts collapsed and
     values set inside it still take effect.
     """
-    # The /slow/ route drip-feeds the body: detection sees the response
-    # immediately, but the job stays "downloading" for seconds — long enough
-    # to observe live stats and to cancel deterministically.
-    page.goto(f"{fixture_server}/")
-    tab_id = tab_id_for(page, service_worker)
-    page.evaluate(
-        """(base) => {
-            const v = document.createElement('video');
-            v.src = base + '/slow/fixture.mp4';
-            v.autoplay = true;
-            v.muted = true;
-            document.body.append(v);
-        }""",
-        fixture_server,
-    )
-    # Detection is header-based; wait for the record before the popup
-    # navigation (it cancels the page's own media fetch mid-flight).
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        reg = service_worker.evaluate("chrome.storage.session.get('media_registry')")
-        if any(t == tab_id and ms for t, ms in reg.get("media_registry") or []):
-            break
-        time.sleep(0.1)
-    else:
-        raise AssertionError("slow media was never detected")
-    wait_for_media(page, ext_id, tab_id)
+    load_slow_media(page, service_worker, ext_id, fixture_server)
 
     # Settings live in a collapsed <details> — hidden until the summary opens.
     summary = page.locator("#settings > summary")

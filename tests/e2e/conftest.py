@@ -14,6 +14,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -191,6 +192,47 @@ def wait_for_downloads(service_worker, count: int = 1, timeout_ms: int = 60_000)
         }""",
         [count, timeout_ms],
     )
+
+
+def trigger_download(page: Page) -> None:
+    """Click Download on the first media card and wait for its job row."""
+    page.locator(".media-card button.primary").first.click()
+    page.wait_for_selector(".job", timeout=10_000)
+
+
+def load_slow_media(page: Page, service_worker, ext_id: str, fixture_server: str) -> int:
+    """Load a page whose media is served slowly, and wait until it is detected.
+
+    The /slow/ route drip-feeds the body: detection sees the response
+    immediately, but the job stays "downloading" for seconds — long enough
+    to observe live behaviour and to act on it deterministically.
+
+    Returns the tab id. On return the popup is open on that tab.
+    """
+    page.goto(f"{fixture_server}/")
+    tab_id = tab_id_for(page, service_worker)
+    page.evaluate(
+        """(base) => {
+            const v = document.createElement('video');
+            v.src = base + '/slow/fixture.mp4';
+            v.autoplay = true;
+            v.muted = true;
+            document.body.append(v);
+        }""",
+        fixture_server,
+    )
+    # Detection is header-based; wait for the record before the popup
+    # navigation (it cancels the page's own media fetch mid-flight).
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        reg = service_worker.evaluate("chrome.storage.session.get('media_registry')")
+        if any(t == tab_id and ms for t, ms in reg.get("media_registry") or []):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("slow media was never detected")
+    wait_for_media(page, ext_id, tab_id)
+    return tab_id
 
 
 def probe_media(path: Path) -> dict:

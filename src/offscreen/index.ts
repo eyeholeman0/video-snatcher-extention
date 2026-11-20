@@ -6,9 +6,13 @@
 
 import type { OffscreenToSw, SwToOffscreen } from "../shared/messages.ts";
 
-/** Consecutive crash/restart cycles; reset whenever the worker reports in. */
+/** Shown to the user when the engine is beyond recovering. */
+const DEAD_ENGINE = "engine worker unavailable (it kept crashing) — reload the extension";
+
+/** Consecutive crash/restart cycles with no worker message in between. */
 let crashes = 0;
-let worker = spawnWorker();
+/** Null once the engine has been given up on; see the error handler. */
+let worker: Worker | null = spawnWorker();
 
 /** Start the engine worker and wire its message/error handlers. */
 function spawnWorker(): Worker {
@@ -32,12 +36,43 @@ function spawnWorker(): Worker {
       } satisfies OffscreenToSw)
       .catch(() => undefined);
     w.terminate();
-    // A worker that dies on startup (bad build, missing wasm) must not be
-    // respawned in a tight loop.
+    // A worker that dies before it can report anything (bad build, missing
+    // wasm) must not be respawned in a tight loop. After a few tries give up
+    // and fail jobs fast (see replyToDeadEngine) instead of accepting work
+    // for a worker that will never answer.
     if (crashes++ < 3) worker = spawnWorker();
+    else worker = null;
   });
 
   return w;
+}
+
+/**
+ * The engine is gone: report the failure against the job that was just
+ * handed to us, so it errors immediately instead of waiting forever for a
+ * worker that no longer exists.
+ */
+function replyToDeadEngine(message: SwToOffscreen): void {
+  if (message.type === "engine:run") {
+    void chrome.runtime
+      .sendMessage({
+        type: "engine:error",
+        payload: { jobId: message.payload.job.id, message: DEAD_ENGINE },
+      } satisfies OffscreenToSw)
+      .catch(() => undefined);
+  } else if (message.type === "engine:preview") {
+    void chrome.runtime
+      .sendMessage({
+        type: "engine:previewError",
+        payload: {
+          previewId: message.payload.request.previewId,
+          mediaId: message.payload.request.mediaId,
+          message: DEAD_ENGINE,
+        },
+      } satisfies OffscreenToSw)
+      .catch(() => undefined);
+  }
+  // abort/cleanup/releasePreview need no reply: the SW cleans up locally.
 }
 
 // SW → worker. A ping is answered synchronously so the service worker can
@@ -47,6 +82,10 @@ chrome.runtime.onMessage.addListener(
   (message: SwToOffscreen, _sender, sendResponse: (r: unknown) => void) => {
     if (message.type === "engine:ping") {
       sendResponse({ type: "engine:pong", payload: {} } satisfies OffscreenToSw);
+      return;
+    }
+    if (!worker) {
+      replyToDeadEngine(message);
       return;
     }
     if (

@@ -152,13 +152,13 @@ async function fetchHls(
 
   // Key material is fetched once per distinct key URI and reused across
   // segments and renditions (playlists may rotate keys mid-stream).
-  const keyBytes = new Map<string, Uint8Array>();
+  const keyCache = new Map<string, Uint8Array>();
 
   const bytesAfterVideo = await appendHlsSegments(
     playlist,
     writer,
     source,
-    keyBytes,
+    keyCache,
     signal,
     spanHooks(hooks, 0, videoCount / total),
     0,
@@ -168,7 +168,7 @@ async function fetchHls(
       audioPlaylist,
       audioWriter,
       source,
-      keyBytes,
+      keyCache,
       signal,
       spanHooks(hooks, videoCount / total, 1),
       bytesAfterVideo,
@@ -188,7 +188,7 @@ async function appendHlsSegments(
   playlist: HlsMediaPlaylist,
   writer: opfs.OpfsWriter,
   source: EngineSource,
-  keyBytes: Map<string, Uint8Array>,
+  keyCache: Map<string, Uint8Array>,
   signal: AbortSignal,
   hooks: RunHooks,
   bytesBefore: number,
@@ -207,12 +207,11 @@ async function appendHlsSegments(
       // init segment sits at plan index 0 but is not part of the sequence.
       const seq = playlist.mediaSequence + index - (playlist.initSegment ? 1 : 0);
       const iv = key.iv ? hexToIv(key.iv) : sequenceIv(seq);
+      // Resolve the key first: an unsupported method must fail the job
+      // before the segment body is downloaded.
+      const aesKey = await keyFor(key, keyCache, source, signal);
       const encrypted = await fetchBytes(segment.url, source.headers, signal);
-      const plain = await aesCbcDecrypt(
-        encrypted,
-        await keyFor(key, keyBytes, source, signal),
-        iv,
-      );
+      const plain = await aesCbcDecrypt(encrypted, aesKey, iv);
       await writer.write(plain);
       bytesBefore += plain.byteLength;
     } else {

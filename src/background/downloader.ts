@@ -345,15 +345,18 @@ export class DownloadManager {
     // (blob revoke + OPFS delete) happens when the last one lands.
   }
 
-  /** Revoke the worker's blob URL and drop the job's OPFS directory. */
+  /**
+   * Revoke the worker's blob URLs and drop the job's OPFS directory.
+   * Only the worker can revoke what it created, but the files live in this
+   * origin's OPFS — so they are deleted here as well. The message alone is
+   * not enough: a dead worker accepts it and does nothing, which is exactly
+   * when there is the most to clean up.
+   */
   async #cleanupEngine(jobId: string): Promise<void> {
     const job = this.#jobs.get(jobId);
     if (job) registry.unprotect(job.mediaId);
-    try {
-      await sendToOffscreen({ type: "engine:cleanup", payload: { jobId } });
-    } catch {
-      await opfs.removeJob(jobId).catch(() => undefined);
-    }
+    await opfs.removeJob(jobId).catch(() => undefined);
+    await sendToOffscreen({ type: "engine:cleanup", payload: { jobId } }).catch(() => undefined);
   }
 
   /**

@@ -175,26 +175,16 @@ export class MediaRegistry {
   async clearTab(tabId: number): Promise<void> {
     await this.load();
     this.#generation.delete(tabId);
-    if (this.#tabs.delete(tabId)) {
-      await this.#persist();
-      this.#emit(tabId);
+    const tab = this.#tabs.get(tabId);
+    if (!tab) return;
+    // A job outlives its tab: a queued download still needs its record to
+    // resolve the source when its turn comes, so only unprotected rows go.
+    for (const id of [...tab.keys()]) {
+      if (!this.#protected.has(id)) tab.delete(id);
     }
-  }
-
-  /** Remove records whose tab no longer exists (call on startup & tab close). */
-  async pruneClosedTabs(liveTabIds: Set<number>): Promise<void> {
-    await this.load();
-    let changed = false;
-    for (const tabId of [...this.#tabs.keys()]) {
-      if (!liveTabIds.has(tabId)) {
-        this.#tabs.delete(tabId);
-        changed = true;
-      }
-    }
-    if (changed) {
-      await this.#persist();
-      for (const tabId of liveTabIds) this.#emit(tabId);
-    }
+    if (tab.size === 0) this.#tabs.delete(tabId);
+    await this.#persist();
+    this.#emit(tabId);
   }
 
   async #persist(): Promise<void> {
