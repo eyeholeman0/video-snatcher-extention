@@ -11,7 +11,7 @@
  */
 
 import { parseM3u8, type HlsMediaPlaylist, type HlsSegment } from "../shared/m3u8.ts";
-import { expandSegments, parseMpd, type DashMpd, type DashRepresentation, type DashSegmentRef } from "../shared/mpd.ts";
+import { expandSegments, parseMpd, type DashRepresentation, type DashSegmentRef } from "../shared/mpd.ts";
 import type { EngineSource } from "../shared/messages.ts";
 import * as opfs from "../shared/opfs.ts";
 import { abortError, fetchAppend, fetchBytes, fetchText, isAbort } from "./fetcher.ts";
@@ -139,30 +139,62 @@ async function fetchHls(
 ): Promise<void> {
   const playlist = await loadMediaPlaylist(source, source.variantUrl, signal);
   const key = await resolveHlsKey(playlist, source, signal);
-  await appendHlsSegments(playlist, writer, source, key, signal, hooks);
-
+  let audioPlaylist: HlsMediaPlaylist | undefined;
+  let audioKey: HlsKeyMaterial | undefined;
   if (audioWriter && source.audioUrl) {
-    const audioPlaylist = await loadMediaPlaylist(source, source.audioUrl, signal);
-    const audioKey = await resolveHlsKey(audioPlaylist, source, signal);
-    await appendHlsSegments(audioPlaylist, audioWriter, source, audioKey, signal, hooks);
+    audioPlaylist = await loadMediaPlaylist(source, source.audioUrl, signal);
+    audioKey = await resolveHlsKey(audioPlaylist, source, signal);
+  }
+
+  // Video and audio passes share one progress bar and one byte counter:
+  // the audio pass continues where the video pass ended instead of
+  // resetting both (which made progress/ETA nonsense for split renditions).
+  const videoCount = hlsPlan(playlist).length;
+  const audioCount = audioPlaylist ? hlsPlan(audioPlaylist).length : 0;
+  const total = videoCount + audioCount || 1;
+
+  const bytesAfterVideo = await appendHlsSegments(
+    playlist,
+    writer,
+    source,
+    key,
+    signal,
+    spanHooks(hooks, 0, videoCount / total),
+    0,
+  );
+  if (audioPlaylist && audioWriter && audioCount > 0) {
+    await appendHlsSegments(
+      audioPlaylist,
+      audioWriter,
+      source,
+      audioKey,
+      signal,
+      spanHooks(hooks, videoCount / total, 1),
+      bytesAfterVideo,
+    );
   }
 }
 
+function hlsPlan(playlist: HlsMediaPlaylist): HlsSegment[] {
+  return [...(playlist.initSegment ? [playlist.initSegment] : []), ...playlist.segments];
+}
+
+/**
+ * Append one rendition's segments to `writer`. `bytesBefore` is the job's
+ * running byte count (previous renditions included) and is returned updated.
+ */
 async function appendHlsSegments(
   playlist: HlsMediaPlaylist,
   writer: opfs.OpfsWriter,
   source: EngineSource,
-  key: { bytes: Uint8Array; iv?: string } | undefined,
+  key: HlsKeyMaterial | undefined,
   signal: AbortSignal,
   hooks: RunHooks,
-): Promise<void> {
-  const plan: HlsSegment[] = [
-    ...(playlist.initSegment ? [playlist.initSegment] : []),
-    ...playlist.segments,
-  ];
+  bytesBefore: number,
+): Promise<number> {
+  const plan = hlsPlan(playlist);
   if (plan.length === 0) throw new Error("HLS playlist has no segments");
 
-  let bytesBefore = 0;
   for (const [index, segment] of plan.entries()) {
     if (signal.aborted) throw abortError();
 
@@ -179,12 +211,14 @@ async function appendHlsSegments(
         signal,
         bytesBefore,
         byteRange: segment.byteRange,
-        onProgress: ({ bytesDone, bytesTotal }) =>
-          hooks.onProgress((index + 1) / plan.length, bytesDone, bytesTotal),
+        // A segment fetch declares only its own size — never a job total.
+        onProgress: ({ bytesDone }) =>
+          hooks.onProgress((index + 1) / plan.length, bytesDone),
       });
     }
     hooks.onProgress((index + 1) / plan.length, bytesBefore);
   }
+  return bytesBefore;
 }
 
 /** Fetch a media playlist; follow one master level if needed. */
@@ -271,29 +305,57 @@ async function fetchDash(
 
   const rep = pickDashRepresentation(source, mpd.representations, false);
   if (!rep) throw new Error("DASH video representation not found");
-  await appendDashSegments(mpd, rep, writer, source, signal, hooks);
+  const audioRep =
+    audioWriter && source.audioUrl
+      ? pickDashRepresentation(source, mpd.representations, true)
+      : undefined;
 
-  if (audioWriter && source.audioUrl) {
-    const audioRep = pickDashRepresentation(source, mpd.representations, true);
-    if (audioRep) {
-      await appendDashSegments(mpd, audioRep, audioWriter, source, signal, hooks);
-    }
+  // Same shared-progress scheme as HLS: one bar, one byte counter, no
+  // reset when the second (audio) rendition starts.
+  const videoPlan = dashPlan(rep);
+  const audioPlan = audioRep ? dashPlan(audioRep) : [];
+  const total = videoPlan.length + audioPlan.length || 1;
+
+  const bytesAfterVideo = await appendDashSegments(
+    videoPlan,
+    writer,
+    source,
+    signal,
+    spanHooks(hooks, 0, videoPlan.length / total),
+    0,
+  );
+  if (audioRep && audioWriter && audioPlan.length > 0) {
+    await appendDashSegments(
+      audioPlan,
+      audioWriter,
+      source,
+      signal,
+      spanHooks(hooks, videoPlan.length / total, 1),
+      bytesAfterVideo,
+    );
   }
 }
 
+function dashPlan(rep: DashRepresentation): DashSegmentRef[] {
+  const { init, segments } = expandSegments(rep.source, rep);
+  return [...(init ? [init] : []), ...segments];
+}
+
+/**
+ * Append one representation's segments to `writer`. `bytesBefore` is the
+ * job's running byte count (previous renditions included) and is returned
+ * updated.
+ */
 async function appendDashSegments(
-  mpd: DashMpd,
-  rep: DashRepresentation,
+  plan: DashSegmentRef[],
   writer: opfs.OpfsWriter,
   source: EngineSource,
   signal: AbortSignal,
   hooks: RunHooks,
-): Promise<void> {
-  const { init, segments } = expandSegments(rep.source, rep);
-  const plan: DashSegmentRef[] = [...(init ? [init] : []), ...segments];
+  bytesBefore: number,
+): Promise<number> {
   if (plan.length === 0) throw new Error("DASH representation has no segments");
 
-  let bytesBefore = 0;
   for (const [index, segment] of plan.entries()) {
     if (signal.aborted) throw abortError();
     bytesBefore += await fetchAppend(segment.url, writer, {
@@ -301,11 +363,13 @@ async function appendDashSegments(
       signal,
       bytesBefore,
       byteRange: segment.byteRange,
-      onProgress: ({ bytesDone, bytesTotal }) =>
-        hooks.onProgress((index + 1) / plan.length, bytesDone, bytesTotal),
+      // A segment fetch declares only its own size — never a job total.
+      onProgress: ({ bytesDone }) =>
+        hooks.onProgress((index + 1) / plan.length, bytesDone),
     });
     hooks.onProgress((index + 1) / plan.length, bytesBefore);
   }
+  return bytesBefore;
 }
 
 function pickDashRepresentation(
@@ -322,4 +386,12 @@ function pickDashRepresentation(
 
 function fraction(done: number, total?: number): number {
   return total && total > 0 ? Math.min(done / total, 1) : 0;
+}
+
+/** Remap one rendition pass's 0..1 fraction into its slice of the job's bar. */
+function spanHooks(hooks: RunHooks, start: number, end: number): RunHooks {
+  return {
+    onProgress: (fraction, bytesDone, bytesTotal) =>
+      hooks.onProgress(start + (end - start) * fraction, bytesDone, bytesTotal),
+  };
 }

@@ -1,5 +1,7 @@
 /** Small pure utilities shared across contexts. */
 
+import type { DownloadJob } from "./types.ts";
+
 /** 64-bit-ish FNV-1a hash of a string, as lowercase hex. Not cryptographic. */
 export function hashString(input: string): string {
   let h1 = 0x811c9dc5;
@@ -46,7 +48,47 @@ export function formatDuration(seconds: number | undefined): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+/** Format seconds as remaining time: "45s", "2m 30s", "1h 05m". */
+export function formatEta(seconds: number | undefined): string {
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return "";
+  const s = Math.round(seconds);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
 /** Sleep helper for retry loops. */
 export function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Live download stats: "12.3 MB / ~45.6 MB · 2.5 MB/s · ~2m 13s left".
+ * Totals are estimated from the progress fraction when the source never
+ * declared a size (HLS/DASH); known parts only, so early ticks may show
+ * just a byte count.
+ */
+export function jobStats(job: DownloadJob): string[] {
+  const { bytesDone, bytesTotal, speedBps, progress } = job;
+  const estimated = bytesTotal === undefined && progress > 0.05 && bytesDone !== undefined;
+  const total = bytesTotal ?? (estimated && bytesDone !== undefined ? bytesDone / progress : undefined);
+
+  const parts: string[] = [];
+  if (bytesDone) {
+    if (total) {
+      parts.push(`${formatBytes(bytesDone)} / ${estimated ? "~" : ""}${formatBytes(total)}`);
+    } else {
+      parts.push(formatBytes(bytesDone));
+    }
+  }
+  if (speedBps && speedBps > 0) {
+    parts.push(`${formatBytes(speedBps)}/s`);
+    const remaining = total !== undefined && bytesDone !== undefined ? total - bytesDone : 0;
+    if (remaining > 0) {
+      const eta = formatEta(remaining / speedBps);
+      if (eta) parts.push(`~${eta} left`);
+    }
+  }
+  return parts;
 }

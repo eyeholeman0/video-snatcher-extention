@@ -8,49 +8,51 @@
   <body>
     <header id="header">
       <h1>Video Snatcher</h1>
-      <button id="settings-toggle" class="icon-btn" title="Settings" aria-label="Settings">⚙</button>
     </header>
 
-    <section id="settings-panel" hidden>
-      <label>
-        Preferred quality
-        <select id="setting-quality">
-          <option value="highest">Highest</option>
-          <option value="1080p">1080p</option>
-          <option value="720p">720p</option>
-          <option value="480p">480p</option>
-        </select>
-      </label>
-      <label>
-        Output container
-        <select id="setting-container">
-          <option value="auto">Auto</option>
-          <option value="mp4">MP4</option>
-          <option value="mkv">MKV</option>
-        </select>
-      </label>
-      <label>
-        Max concurrent downloads
-        <input id="setting-concurrency" type="number" min="1" max="16" />
-      </label>
-      <label>
-        Save to subfolder
-        <input id="setting-subdir" type="text" placeholder="e.g. Videos/Clips" />
-      </label>
-      <label>
-        Filename template
-        <input id="setting-template" type="text" placeholder="%title" />
-        <small>%title · %hostname · %date</small>
-      </label>
-      <label class="row">
-        <input id="setting-history" type="checkbox" />
-        Keep download history
-      </label>
-      <label class="row">
-        <input id="setting-notifications" type="checkbox" />
-        Desktop notifications
-      </label>
-    </section>
+    <details id="settings">
+      <summary>⚙ Settings</summary>
+      <div id="settings-panel">
+        <label>
+          Preferred quality
+          <select id="setting-quality">
+            <option value="highest">Highest</option>
+            <option value="1080p">1080p</option>
+            <option value="720p">720p</option>
+            <option value="480p">480p</option>
+          </select>
+        </label>
+        <label>
+          Output container
+          <select id="setting-container">
+            <option value="auto">Auto</option>
+            <option value="mp4">MP4</option>
+            <option value="mkv">MKV</option>
+          </select>
+        </label>
+        <label>
+          Max concurrent downloads
+          <input id="setting-concurrency" type="number" min="1" max="16" />
+        </label>
+        <label>
+          Save to subfolder
+          <input id="setting-subdir" type="text" placeholder="e.g. Videos/Clips" />
+        </label>
+        <label>
+          Filename template
+          <input id="setting-template" type="text" placeholder="%title" />
+          <small>%title · %hostname · %date</small>
+        </label>
+        <label class="row">
+          <input id="setting-history" type="checkbox" />
+          Keep download history
+        </label>
+        <label class="row">
+          <input id="setting-notifications" type="checkbox" />
+          Desktop notifications
+        </label>
+      </div>
+    </details>
 
     <section id="media-section">
       <div class="section-head">
@@ -66,7 +68,10 @@
     </section>
 
     <section id="jobs-section" hidden>
-      <h2>Downloads</h2>
+      <div class="section-head">
+        <h2>Downloads</h2>
+        <button id="clear-canceled" class="link-btn" hidden>Clear canceled</button>
+      </div>
       <div id="jobs-list"></div>
     </section>
 

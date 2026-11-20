@@ -58,12 +58,15 @@ h2 {
   margin: 14px 0 6px;
 }
 
-.icon-btn {
-  border: none;
-  background: none;
-  font-size: 16px;
+#settings > summary {
   cursor: pointer;
-  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 8px 0;
+  user-select: none;
 }
 
 #settings-panel {
@@ -123,7 +126,7 @@ select {
   padding: 10px;
   margin-bottom: 8px;
   display: grid;
-  grid-template-columns: 112px 1fr;
+  grid-template-columns: 112px minmax(0, 1fr);
   gap: 4px 10px;
 }
 
@@ -139,6 +142,7 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .media-host {
@@ -157,6 +161,9 @@ select {
 
 .media-card select {
   grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .thumb {
@@ -255,6 +262,9 @@ button:disabled {
 
 .job {
   display: grid;
+  /* Explicit constrained track: an implicit `auto` column grows to the
+     full untruncated name and widens the whole popup. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   padding: 8px 0;
   border-top: 1px solid var(--card);
@@ -274,12 +284,16 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .job-status {
   color: var(--muted);
   font-size: 11px;
   white-space: nowrap;
+  /* Short status labels ("42%", "saving…") keep their width; the name
+     absorbs all shrinkage. Only error text (below) may shrink/wrap. */
+  flex-shrink: 0;
 }
 
 .job-status.done {
@@ -288,6 +302,17 @@ button:disabled {
 
 .job-status.error {
   color: var(--danger);
+  /* Error text can be long — wrap instead of widening the popup. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: right;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.job-stats {
+  color: var(--muted);
+  font-size: 11px;
 }
 
 progress {
@@ -307,7 +332,7 @@ progress {
 
 .history-row {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px 8px;
   padding: 6px 0;
   border-top: 1px solid var(--card);
@@ -322,6 +347,7 @@ progress {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .history-meta {

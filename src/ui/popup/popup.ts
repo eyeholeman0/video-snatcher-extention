@@ -13,7 +13,7 @@ import type {
   UiState,
 } from "../../shared/types.ts";
 import { pickPreferredVariant } from "../../shared/quality.ts";
-import { formatBytes, formatDuration } from "../../shared/util.ts";
+import { formatBytes, formatDuration, jobStats } from "../../shared/util.ts";
 import { byId, clear, el } from "../shared/dom.ts";
 
 let state: UiState | null = null;
@@ -306,6 +306,7 @@ function renderJobs(): void {
   clear(list);
   const jobs = state?.jobs ?? [];
   section.hidden = jobs.length === 0;
+  byId("clear-canceled").hidden = !jobs.some((j) => j.status === "canceled");
 
   for (const job of jobs) {
     list.append(jobRow(job));
@@ -323,7 +324,8 @@ function jobRow(job: DownloadJob): HTMLElement {
           ? "saving…"
           : job.status === "canceled"
             ? "canceled"
-            : `${Math.round(job.progress * 100)}%${job.bytesDone ? ` · ${formatBytes(job.bytesDone)}` : ""}`;
+            : `${Math.round(job.progress * 100)}%`;
+  const stats = job.status === "downloading" ? jobStats(job) : [];
 
   return el(
     "div",
@@ -335,6 +337,7 @@ function jobRow(job: DownloadJob): HTMLElement {
       el("div", { class: `job-status ${job.status}` }, statusText),
     ),
     el("progress", { value: job.progress, max: 1 }),
+    stats.length > 0 ? el("div", { class: "job-stats" }, stats.join(" · ")) : null,
     (job.status === "downloading" || job.status === "queued") &&
       el(
         "div",
@@ -362,11 +365,6 @@ function renderSettings(settings: Settings): void {
 }
 
 function wireSettings(): void {
-  byId("settings-toggle").addEventListener("click", () => {
-    const panel = byId("settings-panel");
-    panel.hidden = !panel.hidden;
-  });
-
   const patch = (partial: Partial<Settings>) => {
     void send({ type: "ui:updateSettings", payload: partial }).then(refresh).catch(reportUiError);
   };
@@ -393,6 +391,12 @@ function wireSettings(): void {
   byId<HTMLInputElement>("setting-notifications").addEventListener("change", (ev) =>
     patch({ showDesktopNotifications: (ev.target as HTMLInputElement).checked }),
   );
+
+  byId("clear-canceled").addEventListener("click", () => {
+    void send({ type: "ui:clearJobs", payload: { status: "canceled" } })
+      .then(refresh)
+      .catch(reportUiError);
+  });
 
   byId("history-clear").addEventListener("click", () => {
     void send({ type: "ui:clearHistory", payload: {} }).then(() => {

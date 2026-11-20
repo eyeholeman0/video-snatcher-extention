@@ -84,18 +84,38 @@ async function run(
   signal: AbortSignal,
 ): Promise<void> {
   let lastReport = 0;
+  /** Bytes/time of the previous report tick, for speed computation. */
+  let lastBytes: number | undefined;
+  let lastBytesAt = 0;
+  let speedBps: number | undefined;
   try {
     const output = await runDownload(jobId, source, signal, {
       onProgress: (fraction, bytesDone, bytesTotal) => {
         const now = Date.now();
         // Throttle UI updates; always send the terminal 100%.
         if (fraction < 1 && now - lastReport < 400) return;
+        // Speed from byte deltas between report ticks, EMA-smoothed so one
+        // stalled chunk doesn't make the readout jump.
+        if (
+          bytesDone !== undefined &&
+          lastBytes !== undefined &&
+          bytesDone >= lastBytes &&
+          now > lastBytesAt
+        ) {
+          const instant = ((bytesDone - lastBytes) * 1000) / (now - lastBytesAt);
+          speedBps = speedBps === undefined ? instant : speedBps * 0.6 + instant * 0.4;
+        }
+        if (bytesDone !== undefined) {
+          lastBytes = bytesDone;
+          lastBytesAt = now;
+        }
         lastReport = now;
         const progress: EngineProgress = {
           status: fraction >= 1 ? "finalizing" : "downloading",
           fraction,
           bytesDone,
           bytesTotal,
+          speedBps,
         };
         post({ type: "engine:progress", payload: { jobId, progress } });
       },

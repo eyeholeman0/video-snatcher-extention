@@ -13,6 +13,7 @@ import type {
   DownloadJob,
   DownloadOptions,
   HistoryEntry,
+  JobStatus,
   Settings,
   UiState,
 } from "./types.ts";
@@ -25,6 +26,8 @@ export type UiToSw =
       payload: { mediaId: string; variantId: string; options: DownloadOptions };
     }
   | { type: "ui:cancelJob"; payload: { jobId: string } }
+  /** Drop jobs in one state from the jobs list (e.g. clear canceled clutter). */
+  | { type: "ui:clearJobs"; payload: { status: JobStatus } }
   | { type: "ui:dismissMedia"; payload: { mediaId: string } }
   | { type: "ui:updateSettings"; payload: Partial<Settings> }
   | {

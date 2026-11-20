@@ -49,6 +49,9 @@ async function dispatch(message: UiMessage): Promise<SwToUi | void> {
     case "ui:cancelJob":
       await downloader.cancelJob(message.payload.jobId);
       return;
+    case "ui:clearJobs":
+      await downloader.clearJobs(message.payload.status);
+      return;
     case "ui:dismissMedia": {
       const media = await registry.findAnywhere(message.payload.mediaId);
       if (media) await registry.remove(media.tabId, media.id);

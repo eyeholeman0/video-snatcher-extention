@@ -13,9 +13,11 @@ unit tests and tests/e2e/verify_real_chrome.py).
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import expect
 
 from conftest import (
     assert_av_media,
@@ -43,6 +45,20 @@ def trigger_download(page) -> None:
     page.locator(".media-card button.primary").first.click()
     # Job row appears in the popup.
     page.wait_for_selector(".job", timeout=10_000)
+
+
+def wait_for_setting(service_worker, key: str, value, timeout_s: float = 5.0) -> None:
+    """Wait until a settings patch from the popup reached chrome.storage.local."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            stored = service_worker.evaluate("chrome.storage.local.get('settings')")
+            if (stored.get("settings") or {}).get(key) == value:
+                return
+        except Exception:
+            pass  # MV3 worker restarts mid-call; poll again
+        time.sleep(0.1)
+    raise AssertionError(f"setting {key} never became {value!r}")
 
 
 def test_download_progressive(page, fixture_server, service_worker, ext_id):
@@ -122,3 +138,77 @@ def test_download_audio_mp3(page, fixture_server, service_worker, ext_id):
     types = {s["codec_type"] for s in info["streams"]}
     assert types == {"audio"}, f"expected audio only, got {types}"
     assert all(s["codec_name"] == "mp3" for s in info["streams"]), info["streams"]
+
+
+def test_clear_canceled_downloads(page, fixture_server, service_worker, ext_id):
+    """Live download stats + the "Clear canceled" button, on a slow download.
+
+    Also exercises the expandable settings section: it starts collapsed and
+    values set inside it still take effect.
+    """
+    # The /slow/ route drip-feeds the body: detection sees the response
+    # immediately, but the job stays "downloading" for seconds — long enough
+    # to observe live stats and to cancel deterministically.
+    page.goto(f"{fixture_server}/")
+    tab_id = tab_id_for(page, service_worker)
+    page.evaluate(
+        """(base) => {
+            const v = document.createElement('video');
+            v.src = base + '/slow/fixture.mp4';
+            v.autoplay = true;
+            v.muted = true;
+            document.body.append(v);
+        }""",
+        fixture_server,
+    )
+    # Detection is header-based; wait for the record before the popup
+    # navigation (it cancels the page's own media fetch mid-flight).
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        reg = service_worker.evaluate("chrome.storage.session.get('media_registry')")
+        if any(t == tab_id and ms for t, ms in reg.get("media_registry") or []):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("slow media was never detected")
+    wait_for_media(page, ext_id, tab_id)
+
+    # Settings live in a collapsed <details> — hidden until the summary opens.
+    summary = page.locator("#settings > summary")
+    assert summary.is_visible()
+    assert not page.locator("#setting-concurrency").is_visible()
+    summary.click()
+    page.locator("#setting-concurrency").fill("2")
+    page.locator("#setting-concurrency").press("Tab")  # blur commits the change
+    wait_for_setting(service_worker, "maxConcurrentDownloads", 2)
+
+    # No canceled jobs yet → the button is hidden.
+    assert not page.locator("#clear-canceled").is_visible()
+    # Jobs persist across tests in the shared context (the list is global),
+    # so count against a baseline instead of an absolute number.
+    jobs_before = page.locator(".job").count()
+
+    trigger_download(page)
+    stats = page.locator(".job-stats").first
+    stats.wait_for(state="attached", timeout=10_000)
+    # Size, speed, and remaining time while downloading.
+    expect(stats).to_contain_text("/")
+    expect(stats).to_contain_text("/s")
+    expect(stats).to_contain_text("left")
+
+    # The drip keeps the job in "downloading" — the cancel cannot race it.
+    page.locator(".job:has(.job-status.downloading) button", has_text="Cancel").first.click()
+    page.locator(".job-status.canceled").wait_for(state="attached", timeout=10_000)
+
+    # Clearing removes the row and hides the button again.
+    clear = page.locator("#clear-canceled")
+    assert clear.is_visible()
+    clear.click()
+    page.locator(".job-status.canceled").wait_for(state="detached", timeout=10_000)
+    assert page.locator(".job").count() == jobs_before
+    assert not clear.is_visible()
+
+    # Restore the default for the shared browser context.
+    page.locator("#setting-concurrency").fill("3")
+    page.locator("#setting-concurrency").press("Tab")
+    wait_for_setting(service_worker, "maxConcurrentDownloads", 3)

@@ -8,6 +8,7 @@
 import type {
   DownloadJob,
   DownloadOptions,
+  JobStatus,
   MediaRecord,
   MediaVariant,
 } from "../shared/types.ts";
@@ -131,6 +132,29 @@ export class DownloadManager {
     await this.#persist();
     this.#emit();
     void this.#pump();
+  }
+
+  /**
+   * Drop jobs in one state from the list (e.g. clear canceled clutter).
+   * Only terminal jobs are ever removed — active work keeps its queue slot.
+   */
+  async clearJobs(status: JobStatus): Promise<void> {
+    let changed = false;
+    for (const [id, job] of [...this.#jobs]) {
+      if (job.status !== status || this.#activeJobs.has(id)) continue;
+      this.#jobs.delete(id);
+      this.#pendingOutputs.delete(id);
+      for (const [browserId, jobId] of [...this.#byBrowserId]) {
+        if (jobId === id) this.#byBrowserId.delete(browserId);
+      }
+      registry.unprotect(job.mediaId);
+      // Belt and braces: cleanup is idempotent (revoked blob URLs, gone dirs).
+      void this.#cleanupEngine(id).catch(() => undefined);
+      changed = true;
+    }
+    if (!changed) return;
+    await this.#persist();
+    this.#emit();
   }
 
   /** Route engine messages (called from the runtime router). */

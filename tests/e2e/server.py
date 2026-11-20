@@ -8,11 +8,18 @@ from __future__ import annotations
 
 import functools
 import threading
+import time
 import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
+
+# Body pacing for the /slow/ route: small chunks with pauses keep a job in
+# "downloading" for seconds even over loopback (deterministic cancel/stats
+# windows — real transfer speeds finish these fixtures in milliseconds).
+SLOW_CHUNK = 32 * 1024
+SLOW_DELAY_S = 0.2
 
 
 class RangeHandler(SimpleHTTPRequestHandler):
@@ -42,6 +49,9 @@ class RangeHandler(SimpleHTTPRequestHandler):
 
         if parsed.path.startswith("/api/"):
             return self._send_api(parsed.path.removeprefix("/api/").rstrip("/"))
+
+        if parsed.path.startswith("/slow/"):
+            return self._send_slow(Path(parsed.path.removeprefix("/slow/")))
 
         range_header = self.headers.get("Range")
         if not range_header:
@@ -100,6 +110,25 @@ class RangeHandler(SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    def _send_slow(self, relative: Path):  # noqa: ANN201
+        """Serve a fixture file with a drip-fed body (slow-network emulation).
+
+        Headers (Content-Length included) go out immediately so detection
+        runs on response start; the body trickles in so downloads take
+        seconds instead of milliseconds.
+        """
+        target = (FIXTURES / relative).resolve()
+        if not str(target).startswith(str(FIXTURES.resolve())) or not target.is_file():
+            self.send_error(404, "File not found")
+            return None
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", self.guess_type(str(target)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        return _SlowReader(data)
+
     def _send_fixture(self, relative: Path):  # noqa: ANN201
         """Serve a file from the fixtures dir with a generic content type."""
         target = (FIXTURES / relative).resolve()
@@ -131,6 +160,27 @@ class _BytesReader:
     def read(self, n: int = -1) -> bytes:
         if n is None or n < 0:
             n = len(self._buf) - self._pos
+        chunk = self._buf[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        pass
+
+
+class _SlowReader:
+    """File-like wrapper that drip-feeds in-memory bytes (slow-network emulation)."""
+
+    def __init__(self, data: bytes):
+        self._buf = data
+        self._pos = 0
+
+    def read(self, n: int = -1) -> bytes:
+        if self._pos >= len(self._buf):
+            return b""
+        if n is None or n < 0 or n > SLOW_CHUNK:
+            n = SLOW_CHUNK
+        time.sleep(SLOW_DELAY_S)
         chunk = self._buf[self._pos : self._pos + n]
         self._pos += len(chunk)
         return chunk
@@ -178,10 +228,15 @@ def parse_range(header: str, size: int) -> tuple[int | None, int]:
         return None, 0
 
 
+class _QuietServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):  # noqa: ANN001, ANN002
+        pass  # clients canceling slow downloads close the socket mid-write
+
+
 def start_server(directory: Path = FIXTURES) -> tuple[ThreadingHTTPServer, str]:
     """Start the fixture server on an ephemeral port. Returns (server, base_url)."""
     handler = functools.partial(RangeHandler, directory=str(directory))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = _QuietServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
