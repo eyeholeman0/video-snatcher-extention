@@ -10,7 +10,6 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  isMasterPlaylist,
   parseM3u8,
   type HlsMasterPlaylist,
   type HlsMediaPlaylist,
@@ -116,16 +115,21 @@ test("EXT-X-KEY and EXT-X-MAP", () => {
   const media = playlist as HlsMediaPlaylist;
   assert.equal(media.kind, "media");
 
-  // Effective key = last non-NONE key, even after a METHOD=NONE tag.
-  assert.ok(media.key);
-  assert.equal(media.key.method, "AES-128");
-  assert.equal(media.key.uri, "https://example.com/hls/key.bin");
-  assert.equal(media.key.iv, "0x0123456789abcdef0123456789abcdef");
+  // Keys are per segment: a.ts is encrypted, b.ts is clear again because
+  // METHOD=NONE removes any encryption applied so far (RFC 8216 §4.3.2.4).
+  const [a, b] = media.segments;
+  assert.ok(a && b);
+  assert.equal(a.key?.method, "AES-128");
+  assert.equal(a.key?.uri, "https://example.com/hls/key.bin");
+  assert.equal(a.key?.iv, "0x0123456789abcdef0123456789abcdef");
+  assert.equal(b.key, undefined);
 
   assert.ok(media.initSegment);
   assert.equal(media.initSegment.url, "https://example.com/hls/init.mp4");
   assert.equal(media.initSegment.duration, 0);
   assert.deepEqual(media.initSegment.byteRange, { length: 1000, offset: 0 });
+  // The init segment precedes the first EXT-X-KEY, so it is not encrypted.
+  assert.equal(media.initSegment.key, undefined);
 
   assert.equal(media.segments.length, 2);
 });
@@ -157,14 +161,14 @@ test("SAMPLE-AES keys and unresolvable-byterange errors", () => {
     ["#EXTM3U", "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"", "#EXTINF:1,", "a.ts"].join("\n"),
     BASE,
   ) as HlsMediaPlaylist;
-  assert.equal(keyed.key?.method, "SAMPLE-AES");
+  assert.equal(keyed.segments[0]?.key?.method, "SAMPLE-AES");
 
   // An unknown METHOD maps to OTHER instead of throwing.
   const other = parseM3u8(
     ["#EXTM3U", "#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"k\"", "#EXTINF:1,", "a.ts"].join("\n"),
     BASE,
   ) as HlsMediaPlaylist;
-  assert.equal(other.key?.method, "OTHER");
+  assert.equal(other.segments[0]?.key?.method, "OTHER");
 
   // BYTERANGE without offset and without a preceding byte range is an error.
   assert.throws(
@@ -185,23 +189,20 @@ test("garbage input throws 'not an M3U8 playlist'", () => {
   assert.throws(() => parseM3u8("#EXTINF:2,\na.ts", BASE), /not an M3U8 playlist/);
 });
 
-test("isMasterPlaylist peeks the first meaningful tag", () => {
-  const master = ["#EXTM3U", '#EXT-X-STREAM-INF:BANDWIDTH=1', "v.m3u8"].join("\n");
-  const media = ["#EXTM3U", "#EXTINF:2,", "a.ts"].join("\n");
-  assert.equal(isMasterPlaylist(master), true);
-  assert.equal(isMasterPlaylist(media), false);
-  assert.equal(isMasterPlaylist("garbage"), false);
-  assert.equal(isMasterPlaylist(""), false);
-  // EXT-X-MEDIA-SEQUENCE must not be mistaken for EXT-X-MEDIA.
-  assert.equal(
-    isMasterPlaylist(["#EXTM3U", "#EXT-X-MEDIA-SEQUENCE:0", "#EXTINF:2,", "a.ts"].join("\n")),
-    false,
-  );
-  // EXT-X-MEDIA alone (audio-only master) still counts as master.
-  assert.equal(
-    isMasterPlaylist(["#EXTM3U", '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="n"'].join("\n")),
-    true,
-  );
+test("EXT-X-MEDIA-SEQUENCE is the sequence number of the first segment", () => {
+  const offset = parseM3u8(
+    ["#EXTM3U", "#EXT-X-MEDIA-SEQUENCE:1000", "#EXTINF:2,", "a.ts"].join("\n"),
+    BASE,
+  ) as HlsMediaPlaylist;
+  assert.equal(offset.mediaSequence, 1000);
+
+  // Absent (or unparseable) means 0.
+  for (const text of [
+    ["#EXTM3U", "#EXTINF:2,", "a.ts"].join("\n"),
+    ["#EXTM3U", "#EXT-X-MEDIA-SEQUENCE:nope", "#EXTINF:2,", "a.ts"].join("\n"),
+  ]) {
+    assert.equal((parseM3u8(text, BASE) as HlsMediaPlaylist).mediaSequence, 0);
+  }
 });
 
 test("parses a real ffmpeg-generated playlist", (t) => {

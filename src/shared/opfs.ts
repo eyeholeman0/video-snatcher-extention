@@ -68,11 +68,6 @@ export async function openFile(jobId: string, filename: string): Promise<File> {
   return handle.getFile();
 }
 
-export async function fileSize(jobId: string, filename: string): Promise<number> {
-  const file = await openFile(jobId, filename);
-  return file.size;
-}
-
 /** Delete a job directory and everything in it. */
 export async function removeJob(jobId: string): Promise<void> {
   const jobs = await jobsRoot();

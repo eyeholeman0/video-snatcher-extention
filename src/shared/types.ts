@@ -135,11 +135,7 @@ export interface Settings {
   showDesktopNotifications: boolean;
   /** Smart-naming template, e.g. "%title" or "%hostname-%title". */
   filenameTemplate: string;
-  /** Per-host default action overrides. */
-  defaultActionPerHost: Record<string, DefaultAction>;
 }
-
-export type DefaultAction = "download" | "audio" | "copy-url";
 
 export const DEFAULT_SETTINGS: Settings = {
   maxConcurrentDownloads: 3,
@@ -150,7 +146,6 @@ export const DEFAULT_SETTINGS: Settings = {
   historyDays: 30,
   showDesktopNotifications: true,
   filenameTemplate: "%title",
-  defaultActionPerHost: {},
 };
 
 /** One history row. */

@@ -18,6 +18,9 @@ export class MediaRegistry {
   #tabs = new Map<number, Map<string, MediaRecord>>();
   #loaded = false;
   /** Media referenced by active download jobs — never evicted. */
+  // shortcut: one job per media id — a second job for the same media is not
+  // refcounted, so the first to finish re-enables eviction. Upgrade to a
+  // counter if same-media parallel jobs become common.
   #protected = new Set<string>();
   /**
    * Per-tab detection session counter, bumped on every top-level navigation.
@@ -160,6 +163,8 @@ export class MediaRegistry {
 
   async remove(tabId: number, mediaId: string): Promise<void> {
     await this.load();
+    // A running/queued job still needs its record to resolve the source.
+    if (this.#protected.has(mediaId)) return;
     const tab = this.#tabs.get(tabId);
     if (tab?.delete(mediaId)) {
       await this.#persist();

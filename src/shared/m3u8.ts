@@ -8,8 +8,8 @@
  * Handles: BOM and CRLF, comments and unknown tags, EXT-X-STREAM-INF
  * attribute lists (quoted values containing commas), EXT-X-MEDIA renditions,
  * EXTINF float durations, EXT-X-BYTERANGE (with offset continuation),
- * EXT-X-KEY (effective key = last non-NONE key), EXT-X-MAP (init segment),
- * EXT-X-TARGETDURATION, and EXT-X-ENDLIST.
+ * EXT-X-KEY (recorded per segment; METHOD=NONE clears), EXT-X-MAP (init
+ * segment), EXT-X-MEDIA-SEQUENCE, EXT-X-TARGETDURATION, and EXT-X-ENDLIST.
  */
 
 /** One media segment of a media playlist. */
@@ -20,6 +20,13 @@ export interface HlsSegment {
   duration: number;
   /** Byte range into the resource (EXT-X-BYTERANGE), inclusive-offset form. */
   byteRange?: { length: number; offset: number };
+  /**
+   * Encryption in effect for this segment (the last EXT-X-KEY seen; a
+   * METHOD=NONE tag clears it). Absent means the segment is not encrypted —
+   * keys change mid-playlist (ad insertion, rotation), so they are per
+   * segment and not a property of the playlist.
+   */
+  key?: HlsKey;
 }
 
 /** Encryption key (EXT-X-KEY) applying to the segments that follow it. */
@@ -71,11 +78,11 @@ export interface HlsMediaPlaylist {
   kind: "media";
   /** EXT-X-TARGETDURATION in seconds. */
   targetDuration?: number;
+  /** EXT-X-MEDIA-SEQUENCE: sequence number of `segments[0]` (0 when absent). */
+  mediaSequence: number;
   /** true when #EXT-X-ENDLIST is present (VOD). */
   endList: boolean;
   segments: HlsSegment[];
-  /** Effective encryption key: the last EXT-X-KEY with a method other than NONE. */
-  key?: HlsKey;
   /** fMP4 init segment (EXT-X-MAP); `duration` is always 0. */
   initSegment?: HlsSegment;
 }
@@ -106,21 +113,6 @@ export function parseM3u8(text: string, baseUrl: string): HlsPlaylist {
   return buildPlaylist(state);
 }
 
-/**
- * True when the playlist text looks like a master playlist, i.e. an
- * EXT-X-STREAM-INF or EXT-X-MEDIA tag appears before any EXTINF. Never throws:
- * garbage input returns false.
- */
-export function isMasterPlaylist(text: string): boolean {
-  for (const line of splitLines(text)) {
-    if (!line || !line.startsWith("#")) continue;
-    const tag = tagName(line);
-    if (tag === "#EXT-X-STREAM-INF" || tag === "#EXT-X-MEDIA") return true;
-    if (tag === "#EXTINF") return false;
-  }
-  return false;
-}
-
 // ── parsing state ──────────────────────────────────────────────────────────
 
 interface ParseState {
@@ -138,6 +130,7 @@ interface ParseState {
   /** End byte position of the previous byte-ranged segment (offset continuation). */
   lastByteEnd: number | undefined;
   targetDuration: number | undefined;
+  mediaSequence: number;
   endList: boolean;
   variants: HlsVariantInfo[];
   renditions: HlsRendition[];
@@ -155,6 +148,7 @@ function newParseState(baseUrl: string): ParseState {
     initSegment: undefined,
     lastByteEnd: undefined,
     targetDuration: undefined,
+    mediaSequence: 0,
     endList: false,
     variants: [],
     renditions: [],
@@ -170,9 +164,9 @@ function buildPlaylist(state: ParseState): HlsPlaylist {
     return {
       kind: "media",
       targetDuration: state.targetDuration,
+      mediaSequence: state.mediaSequence,
       endList: state.endList,
       segments: state.segments,
-      key: state.playlistKey,
       initSegment: state.initSegment,
     };
   }
@@ -206,19 +200,27 @@ function handleTag(line: string, state: ParseState): void {
       if (Number.isFinite(n)) state.targetDuration = n;
       break;
     }
+    case "#EXT-X-MEDIA-SEQUENCE": {
+      const n = parseInt(rest.trim(), 10);
+      if (Number.isFinite(n) && n >= 0) state.mediaSequence = n;
+      break;
+    }
     case "#EXT-X-ENDLIST":
       state.endList = true;
       break;
     case "#EXT-X-BYTERANGE":
       state.pendingByteRange = rest.trim();
       break;
-    case "#EXT-X-MAP":
-      state.initSegment = mapFromAttrs(parseAttrList(rest), state.baseUrl);
+    case "#EXT-X-MAP": {
+      const init = mapFromAttrs(parseAttrList(rest), state.baseUrl);
+      if (init) init.key = state.playlistKey;
+      state.initSegment = init;
       break;
+    }
     case "#EXT-X-KEY": {
       const key = keyFromAttrs(parseAttrList(rest), state.baseUrl);
-      // Effective key = last non-NONE key; METHOD=NONE does not clear it.
-      if (key && key.method !== "NONE") state.playlistKey = key;
+      // RFC 8216 §4.3.2.4: METHOD=NONE removes any encryption applied so far.
+      state.playlistKey = key && key.method !== "NONE" ? key : undefined;
       break;
     }
     default:
@@ -241,6 +243,7 @@ function handleUriLine(uri: string, state: ParseState): void {
       url: resolveUri(uri, state.baseUrl),
       duration: state.pendingExtInf,
       byteRange,
+      key: state.playlistKey,
     });
     if (byteRange) state.lastByteEnd = byteRange.offset + byteRange.length;
     state.pendingExtInf = null;

@@ -109,12 +109,38 @@ function reportUiError(err: unknown): void {
 
 // ── rendering ────────────────────────────────────────────────────────────
 
+/** Last-rendered data, so a progress tick does not rebuild the whole DOM. */
+let mediaSig = "";
+let settingsSig = "";
+let historySig = "";
+
 function render(): void {
   if (!state) return;
-  renderMedia();
+  // Job progress arrives several times a second while a download runs.
+  // Rebuilding the media cards and settings on every tick closes an open
+  // quality dropdown, re-fetches every thumbnail <video>, and reverts
+  // settings the user is still typing (change fires on blur). So rebuild a
+  // section only when the data behind it changed.
+  const nextMediaSig = JSON.stringify([
+    visibleMedia(),
+    state.settings.preferredQuality,
+    [...previews],
+  ]);
+  if (nextMediaSig !== mediaSig) {
+    mediaSig = nextMediaSig;
+    renderMedia();
+  }
   renderJobs();
-  renderHistory();
-  renderSettings(state.settings);
+  const nextHistorySig = `${historyEntries.length}|${historyEntries[0]?.id ?? ""}`;
+  if (nextHistorySig !== historySig) {
+    historySig = nextHistorySig;
+    renderHistory();
+  }
+  const nextSettingsSig = JSON.stringify(state.settings);
+  if (nextSettingsSig !== settingsSig) {
+    settingsSig = nextSettingsSig;
+    renderSettings(state.settings);
+  }
 }
 
 function renderMedia(): void {

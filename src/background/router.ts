@@ -61,16 +61,6 @@ async function dispatch(message: UiMessage): Promise<SwToUi | void> {
       await settings.update(message.payload);
       await broadcastState();
       return;
-    case "ui:setDefaultAction": {
-      const s = await settings.get();
-      await settings.update({
-        defaultActionPerHost: {
-          ...s.defaultActionPerHost,
-          [message.payload.host]: message.payload.action,
-        },
-      });
-      return;
-    }
     case "ui:getHistory":
       return { type: "sw:history", payload: { entries: await history.all() } };
     case "ui:requestPreview": {

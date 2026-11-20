@@ -19,7 +19,7 @@ import type {
   OffscreenToSw,
   SwToOffscreen,
 } from "../shared/messages.ts";
-import { deriveBasename } from "../shared/filename.ts";
+import { deriveBasename, sanitizeFilename } from "../shared/filename.ts";
 import { hashString } from "../shared/util.ts";
 import * as opfs from "../shared/opfs.ts";
 import { clearAllReplayRules, installReplayRules, splitHeaders } from "./headers.ts";
@@ -100,6 +100,9 @@ export class DownloadManager {
     this.#jobs.set(job.id, job);
     // Resolve the display/output basename now so the UI can show it.
     const media = await registry.findAnywhere(mediaId);
+    // Protect from queue time on: a queued job still needs its record to
+    // resolve the source when its turn comes.
+    registry.protect(mediaId);
     if (media && !job.options.basename) {
       const s = await settings.get();
       job.options.basename = deriveBasename(s.filenameTemplate, media);
@@ -115,6 +118,7 @@ export class DownloadManager {
     if (!job) return;
     if (job.status === "queued") {
       job.status = "canceled";
+      registry.unprotect(job.mediaId);
       await this.#persist();
       this.#emit();
       return;
@@ -124,6 +128,16 @@ export class DownloadManager {
     // the job is finalized right here. If a result/error message was already
     // in flight, its terminal handling is idempotent with this one.
     await sendToOffscreen({ type: "engine:abort", payload: { jobId } }).catch(() => undefined);
+    if (job.status === "finalizing") {
+      // Outputs are already with chrome.downloads — stop them and forget
+      // them, or a "cancel" would still land the files and write history.
+      for (const [browserId, jid] of [...this.#byBrowserId]) {
+        if (jid !== jobId) continue;
+        this.#byBrowserId.delete(browserId);
+        void chrome.downloads.cancel(browserId).catch(() => undefined);
+      }
+      this.#pendingOutputs.delete(jobId);
+    }
     job.status = "canceled";
     job.finishedAt = Date.now();
     await this.#releaseRules(jobId);
@@ -181,6 +195,13 @@ export class DownloadManager {
       case "engine:error": {
         const job = this.#jobs.get(message.payload.jobId);
         if (!job) {
+          // An empty job id means the engine worker itself died (see
+          // offscreen/index.ts): nothing will report back for the jobs it was
+          // running, so fail them all instead of stalling the queue.
+          if (!message.payload.jobId) {
+            await this.#failEngineOrphans(message.payload.message);
+            break;
+          }
           console.warn("[video-snatcher] engine error for unknown job", message.payload);
           return;
         }
@@ -191,6 +212,7 @@ export class DownloadManager {
         }
         this.#activeJobs.delete(job.id);
         await this.#releaseRules(job.id);
+        await this.#cleanupEngine(job.id);
         await this.#persist();
         this.#emit();
         void this.#pump();
@@ -334,6 +356,31 @@ export class DownloadManager {
     }
   }
 
+  /**
+   * The engine worker died: every job it was still fetching is orphaned and
+   * will never report back. Fail those so their queue slots are released.
+   * Jobs already handed to chrome.downloads ("finalizing") are left alone.
+   */
+  async #failEngineOrphans(message: string): Promise<void> {
+    for (const id of [...this.#activeJobs]) {
+      const job = this.#jobs.get(id);
+      if (!job) {
+        this.#activeJobs.delete(id);
+        continue;
+      }
+      if (job.status === "finalizing") continue;
+      job.status = "error";
+      job.error = message;
+      job.finishedAt = Date.now();
+      this.#activeJobs.delete(id);
+      await this.#releaseRules(id).catch(() => undefined);
+      await this.#cleanupEngine(id).catch(() => undefined);
+    }
+    await this.#persist();
+    this.#emit();
+    void this.#pump();
+  }
+
   async #onDownloadChanged(delta: chrome.downloads.DownloadDelta): Promise<void> {
     const jobId = this.#byBrowserId.get(delta.id);
     if (!jobId) return;
@@ -423,7 +470,12 @@ export async function buildEngineSource(
   if (!variant) throw new Error(`variant not found: ${variantId}`);
 
   const s = await settings.get();
+  const audioOnly = options.audioOnly === true;
   const audio = pickAudio(media, variant);
+  // Audio-only on a split-rendition stream: the audio rendition IS the thing
+  // to download — extracting MP3 from the video-only variant finds no audio.
+  const primary = audioOnly && audio ? audio : variant;
+  const separate = audioOnly ? undefined : audio;
   const basename =
     options.basename?.trim() || deriveBasename(s.filenameTemplate, media) || "video";
   const container = options.container ?? s.preferredContainer;
@@ -431,10 +483,10 @@ export async function buildEngineSource(
   return {
     mediaKind: media.kind,
     masterUrl: media.masterUrl,
-    variantUrl: variant.url,
-    representationId: variant.representationId,
-    audioUrl: audio?.url,
-    audioRepresentationId: audio?.representationId,
+    variantUrl: primary.url,
+    representationId: primary.representationId,
+    audioUrl: separate?.url,
+    audioRepresentationId: separate?.representationId,
     subtitleUrls: media.subtitles
       .filter((sub) => (options.subtitleIds ?? []).includes(sub.id))
       .map((sub) => ({ id: sub.id, url: sub.url, language: sub.language, label: sub.label })),
@@ -442,13 +494,15 @@ export async function buildEngineSource(
     basename,
     duration: media.duration,
     container,
-    audioOnly: options.audioOnly === true,
+    audioOnly,
   };
 }
 
 /** Pair a video rendition with its audio. */
 function pickAudio(media: MediaRecord, variant: MediaVariant): MediaVariant | undefined {
-  if (variant.kind === "audio") return variant;
+  // The variant is already the audio stream — pairing it with itself would
+  // download the same rendition twice and then fail the merge.
+  if (variant.kind === "audio") return undefined;
   if (media.kind === "hls" && variant.audioGroupId && media.audioRenditions?.length) {
     // Audio for this variant comes from an EXT-X-MEDIA playlist; synthesize
     // a variant-like view of it for EngineSource.
@@ -472,8 +526,17 @@ function pickAudio(media: MediaRecord, variant: MediaVariant): MediaVariant | un
   return undefined;
 }
 
+/**
+ * Join the user's download subdirectory onto the filename. Each path segment
+ * is sanitized — nesting ("video/site") is kept, but `..` and characters the
+ * filesystem rejects cannot slip through and fail the save.
+ */
 function joinSubdir(subdir: string, filename: string): string {
-  const clean = subdir.replace(/^[/\\]+|[/\\]+$/g, "");
+  const clean = subdir
+    .split(/[/\\]+/)
+    .map((part) => sanitizeFilename(part, ""))
+    .filter(Boolean)
+    .join("/");
   return clean ? `${clean}/${filename}` : filename;
 }
 

@@ -33,14 +33,6 @@ FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 pytestmark = requires_engine
 
 
-@pytest.fixture(autouse=True)
-def clean_downloads(service_worker):
-    """chrome.downloads history persists per browser context; erase it so
-    wait_for_downloads can't match a previous test's completed download."""
-    service_worker.evaluate("chrome.downloads.erase({})")
-    yield
-
-
 def trigger_download(page) -> None:
     page.locator(".media-card button.primary").first.click()
     # Job row appears in the popup.
@@ -138,6 +130,53 @@ def test_download_audio_mp3(page, fixture_server, service_worker, ext_id):
     types = {s["codec_type"] for s in info["streams"]}
     assert types == {"audio"}, f"expected audio only, got {types}"
     assert all(s["codec_name"] == "mp3" for s in info["streams"]), info["streams"]
+
+
+def test_download_hls_split_renditions(page, fixture_server, service_worker, ext_id):
+    """Video and audio live in separate playlists; the job merges them."""
+    page.goto(f"{fixture_server}/pages/hls-split.html")
+    tab_id = tab_id_for(page, service_worker)
+    wait_for_media(page, ext_id, tab_id)
+
+    trigger_download(page)
+    item = wait_for_downloads(service_worker)[0]
+
+    info = probe_media(Path(item["filename"]))
+    types = {s["codec_type"] for s in info["streams"]}
+    assert types == {"video", "audio"}, f"expected merged A/V, got {types}"
+
+
+def test_download_audio_from_separate_rendition(page, fixture_server, service_worker, ext_id):
+    """The Audio button must extract from the AUDIO rendition. Taking the
+    video rendition instead finds no audio stream and fails the job."""
+    page.goto(f"{fixture_server}/pages/hls-split.html")
+    tab_id = tab_id_for(page, service_worker)
+    wait_for_media(page, ext_id, tab_id)
+
+    page.locator(".media-card button.secondary").first.click()  # "Audio"
+    page.wait_for_selector(".job", timeout=10_000)
+    item = wait_for_downloads(service_worker)[0]
+
+    saved = Path(item["filename"])
+    info = probe_media(saved)
+    types = {s["codec_type"] for s in info["streams"]}
+    assert types == {"audio"}, f"expected audio only, got {types}"
+    assert all(s["codec_name"] == "mp3" for s in info["streams"]), info["streams"]
+
+
+def test_download_hls_behind_referer_gate(page, fixture_server, service_worker, ext_id):
+    """Hotlink-protected download: the media playlist AND every segment 403
+    unless the request carries the page Referer, so the engine's own fetches
+    must replay it via declarativeNetRequest — the detector's manifest fetch
+    alone is not enough to complete the job."""
+    page.goto(f"{fixture_server}/pages/hls-gated-dl.html")
+    tab_id = tab_id_for(page, service_worker)
+    wait_for_media(page, ext_id, tab_id)
+
+    trigger_download(page)
+    item = wait_for_downloads(service_worker)[0]
+
+    assert_av_media(Path(item["filename"]))
 
 
 def test_clear_canceled_downloads(page, fixture_server, service_worker, ext_id):

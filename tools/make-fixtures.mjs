@@ -59,6 +59,85 @@ vod.m3u8
 `,
   "utf8",
 );
+
+// Hotlink-protected DOWNLOAD: the media playlist and every segment carry
+// ?token=secret, so the engine's own fetches must replay the page Referer
+// (via declarativeNetRequest) — not just the detector's manifest fetch.
+writeFileSync(
+  join(fixtures, "hls", "master-gated.m3u8"),
+  `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=320x240
+vod-gated.m3u8?token=secret
+`,
+  "utf8",
+);
+writeFileSync(
+  join(fixtures, "hls", "vod-gated.m3u8"),
+  `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:1
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:1.000000,
+seg0.ts?token=secret
+#EXTINF:1.000000,
+seg1.ts?token=secret
+#EXTINF:1.000000,
+seg2.ts?token=secret
+#EXT-X-ENDLIST
+`,
+  "utf8",
+);
+
+// HLS with a SEPARATE audio rendition: video and audio live in their own
+// playlists and must be merged at download time (or picked alone for the
+// Audio button). Hand-rolled playlists over single-file TS renditions.
+mkdirSync(join(fixtures, "hls-split"), { recursive: true });
+ffmpeg([
+  "-i", join(fixtures, "fixture.mp4"),
+  "-map", "0:v:0", "-c:v", "copy",
+  "-f", "mpegts", join(fixtures, "hls-split", "video.ts"),
+]);
+ffmpeg([
+  "-i", join(fixtures, "fixture.mp4"),
+  "-map", "0:a:0", "-c:a", "copy",
+  "-f", "mpegts", join(fixtures, "hls-split", "audio.ts"),
+]);
+writeFileSync(
+  join(fixtures, "hls-split", "master.m3u8"),
+  `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=640x360,CODECS="avc1.42c00d",AUDIO="aud"
+video.m3u8
+`,
+  "utf8",
+);
+writeFileSync(
+  join(fixtures, "hls-split", "video.m3u8"),
+  `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:3
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:3.000000,
+video.ts
+#EXT-X-ENDLIST
+`,
+  "utf8",
+);
+writeFileSync(
+  join(fixtures, "hls-split", "audio.m3u8"),
+  `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:3
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:3.000000,
+audio.ts
+#EXT-X-ENDLIST
+`,
+  "utf8",
+);
 writeFileSync(
   join(fixtures, "hls", "en.vtt"),
   `WEBVTT
@@ -203,6 +282,41 @@ writeFileSync(
   <script>
     fetch("/hls/vod.m3u8?token=secret").then((r) => r.text()).then(() => {
       document.title = "HLS gated fixture loaded";
+    });
+  </script>
+</body></html>
+`,
+  "utf8",
+);
+
+// Same gate, but for a stream that must be DOWNLOADED: every URL the engine
+// fetches (media playlist + segments) carries ?token=secret too.
+writeFileSync(
+  join(fixtures, "pages", "hls-gated-dl.html"),
+  `<!doctype html>
+<html><head><meta charset="utf-8"><title>HLS gated download fixture</title></head>
+<body>
+  <h1>HLS gated download fixture</h1>
+  <script>
+    fetch("/hls/master-gated.m3u8?token=secret").then((r) => r.text()).then(() => {
+      document.title = "HLS gated download fixture loaded";
+    });
+  </script>
+</body></html>
+`,
+  "utf8",
+);
+
+// Separate video/audio renditions in one master playlist.
+writeFileSync(
+  join(fixtures, "pages", "hls-split.html"),
+  `<!doctype html>
+<html><head><meta charset="utf-8"><title>HLS split fixture</title></head>
+<body>
+  <h1>HLS with a separate audio rendition</h1>
+  <script>
+    fetch("../hls-split/master.m3u8").then((r) => r.text()).then(() => {
+      document.title = "HLS split fixture loaded";
     });
   </script>
 </body></html>

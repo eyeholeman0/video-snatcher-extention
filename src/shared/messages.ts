@@ -9,7 +9,6 @@
  */
 
 import type {
-  DefaultAction,
   DownloadJob,
   DownloadOptions,
   HistoryEntry,
@@ -30,10 +29,6 @@ export type UiToSw =
   | { type: "ui:clearJobs"; payload: { status: JobStatus } }
   | { type: "ui:dismissMedia"; payload: { mediaId: string } }
   | { type: "ui:updateSettings"; payload: Partial<Settings> }
-  | {
-      type: "ui:setDefaultAction";
-      payload: { host: string; action: DefaultAction };
-    }
   | { type: "ui:getHistory"; payload: Record<string, never> }
   | { type: "ui:clearHistory"; payload: Record<string, never> }
   | {

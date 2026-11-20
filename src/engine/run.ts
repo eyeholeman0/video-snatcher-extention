@@ -10,7 +10,7 @@
  * No chrome.* APIs — this module runs in a dedicated Worker.
  */
 
-import { parseM3u8, type HlsMediaPlaylist, type HlsSegment } from "../shared/m3u8.ts";
+import { parseM3u8, type HlsKey, type HlsMediaPlaylist, type HlsSegment } from "../shared/m3u8.ts";
 import { expandSegments, parseMpd, type DashRepresentation, type DashSegmentRef } from "../shared/mpd.ts";
 import type { EngineSource } from "../shared/messages.ts";
 import * as opfs from "../shared/opfs.ts";
@@ -138,12 +138,9 @@ async function fetchHls(
   hooks: RunHooks,
 ): Promise<void> {
   const playlist = await loadMediaPlaylist(source, source.variantUrl, signal);
-  const key = await resolveHlsKey(playlist, source, signal);
   let audioPlaylist: HlsMediaPlaylist | undefined;
-  let audioKey: HlsKeyMaterial | undefined;
   if (audioWriter && source.audioUrl) {
     audioPlaylist = await loadMediaPlaylist(source, source.audioUrl, signal);
-    audioKey = await resolveHlsKey(audioPlaylist, source, signal);
   }
 
   // Video and audio passes share one progress bar and one byte counter:
@@ -153,11 +150,15 @@ async function fetchHls(
   const audioCount = audioPlaylist ? hlsPlan(audioPlaylist).length : 0;
   const total = videoCount + audioCount || 1;
 
+  // Key material is fetched once per distinct key URI and reused across
+  // segments and renditions (playlists may rotate keys mid-stream).
+  const keyBytes = new Map<string, Uint8Array>();
+
   const bytesAfterVideo = await appendHlsSegments(
     playlist,
     writer,
     source,
-    key,
+    keyBytes,
     signal,
     spanHooks(hooks, 0, videoCount / total),
     0,
@@ -167,7 +168,7 @@ async function fetchHls(
       audioPlaylist,
       audioWriter,
       source,
-      audioKey,
+      keyBytes,
       signal,
       spanHooks(hooks, videoCount / total, 1),
       bytesAfterVideo,
@@ -187,7 +188,7 @@ async function appendHlsSegments(
   playlist: HlsMediaPlaylist,
   writer: opfs.OpfsWriter,
   source: EngineSource,
-  key: HlsKeyMaterial | undefined,
+  keyBytes: Map<string, Uint8Array>,
   signal: AbortSignal,
   hooks: RunHooks,
   bytesBefore: number,
@@ -198,11 +199,20 @@ async function appendHlsSegments(
   for (const [index, segment] of plan.entries()) {
     if (signal.aborted) throw abortError();
 
+    const key = segment.key;
     if (key) {
       // Encrypted segment: buffer → decrypt → append (segments are small).
-      const iv = key.iv ? hexToIv(key.iv) : sequenceIv(index);
+      // IV = the segment's media sequence number (RFC 8216 §5.2), which is
+      // the plan index offset by the playlist's EXT-X-MEDIA-SEQUENCE — the
+      // init segment sits at plan index 0 but is not part of the sequence.
+      const seq = playlist.mediaSequence + index - (playlist.initSegment ? 1 : 0);
+      const iv = key.iv ? hexToIv(key.iv) : sequenceIv(seq);
       const encrypted = await fetchBytes(segment.url, source.headers, signal);
-      const plain = await aesCbcDecrypt(encrypted, key.bytes, iv);
+      const plain = await aesCbcDecrypt(
+        encrypted,
+        await keyFor(key, keyBytes, source, signal),
+        iv,
+      );
       await writer.write(plain);
       bytesBefore += plain.byteLength;
     } else {
@@ -240,23 +250,23 @@ async function loadMediaPlaylist(
   return sub;
 }
 
-interface HlsKeyMaterial {
-  bytes: Uint8Array;
-  iv?: string;
-}
-
-async function resolveHlsKey(
-  playlist: HlsMediaPlaylist,
+/** AES-128 key bytes for one segment's EXT-X-KEY, fetched once per URI. */
+async function keyFor(
+  key: HlsKey,
+  cache: Map<string, Uint8Array>,
   source: EngineSource,
   signal: AbortSignal,
-): Promise<HlsKeyMaterial | undefined> {
-  const key = playlist.key;
-  if (!key || key.method === "NONE") return undefined;
+): Promise<Uint8Array> {
   if (key.method !== "AES-128") {
     throw new Error(`unsupported HLS encryption: ${key.method}`);
   }
   if (!key.uri) throw new Error("HLS AES-128 key without URI");
-  return { bytes: await fetchBytes(key.uri, source.headers, signal), iv: key.iv };
+  let bytes = cache.get(key.uri);
+  if (!bytes) {
+    bytes = await fetchBytes(key.uri, source.headers, signal);
+    cache.set(key.uri, bytes);
+  }
+  return bytes;
 }
 
 function hexToIv(hex: string): Uint8Array {

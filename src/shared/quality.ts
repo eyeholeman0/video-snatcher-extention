@@ -10,7 +10,12 @@ export function pickPreferredVariant(
   media: MediaRecord,
   quality: Settings["preferredQuality"],
 ): MediaVariant | undefined {
-  const sorted = [...media.variants].sort(
+  // Audio renditions carry no height, so they sort as 0 and would win a
+  // "≤ 720p" pick or the smallest-variant fallback. Only fall back to them
+  // when the media has no video variant at all (audio-only streams).
+  const videos = media.variants.filter((v) => v.kind !== "audio");
+  const pool = videos.length > 0 ? videos : media.variants;
+  const sorted = [...pool].sort(
     (a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.bandwidth ?? 0) - (a.bandwidth ?? 0),
   );
   if (quality === "highest") return sorted[0];

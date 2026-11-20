@@ -114,6 +114,14 @@ def ext_id(service_worker) -> str:
     return service_worker.url.split("/")[2]
 
 
+@pytest.fixture(autouse=True)
+def clean_downloads(service_worker):
+    """chrome.downloads history persists per browser context; erase it so
+    wait_for_downloads can't match a previous test's completed download."""
+    service_worker.evaluate("chrome.downloads.erase({})")
+    yield
+
+
 @pytest.fixture()
 def page(context: BrowserContext):
     """A fresh tab per test: closing it clears its registry entries

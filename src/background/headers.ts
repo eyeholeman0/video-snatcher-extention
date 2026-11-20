@@ -84,28 +84,17 @@ export function splitHeaders(headers: Record<string, string>): {
   return { fetchHeaders, dnrHeaders };
 }
 
-/** e.g. "https://cdn.x.y.z" → ["z"] is useless; use registrable-ish domain. */
-export function domainForDnr(url: string): string | null {
-  try {
-    const host = new URL(url).hostname;
-    const parts = host.split(".").filter(Boolean);
-    if (parts.length <= 2) return host;
-    // Keep last two labels ("cdn.media.example.com" → "example.com").
-    return parts.slice(-2).join(".");
-  } catch {
-    return null;
-  }
-}
-
-/** Hosts to scope replay rules to: the exact host plus its base domain. */
+/**
+ * Hosts to scope replay rules to — the exact media hosts only. Widening to
+ * the base domain would attach the captured Cookie/Referer to every
+ * subdomain (pay.*, www.*, …) while the rule is live.
+ */
 function hostsForDnr(urls: string[]): string[] {
   const hosts = new Set<string>();
   for (const url of urls) {
     try {
       const host = new URL(url).hostname;
       if (host) hosts.add(host);
-      const base = domainForDnr(url);
-      if (base) hosts.add(base);
     } catch {
       /* skip unparseable */
     }
@@ -117,12 +106,12 @@ function hostsForDnr(urls: string[]): string[] {
  * Install DNR session rules that set the given request headers on requests
  * to the media hosts. Returns a cleanup fn.
  *
- * Note: the rules deliberately do NOT scope by initiator — DNR
- * `initiatorDomains` does not match this extension's own fetches (the
- * extension id is not a domain), which is exactly the fetch that needs the
- * replayed headers. This matches the Video Download Helper rule shape
- * (modifyHeaders + no initiator scoping); rules live only for the duration
- * of a job / manifest fetch.
+ * Scoping: `tabIds: [-1]` matches requests that do not originate from a tab
+ * — i.e. exactly this extension's own fetches (service worker + offscreen
+ * engine), which are the ones that need the replayed headers. Pages in tabs
+ * are never matched, so a job cannot lend your cookie to unrelated sites.
+ * (`initiatorDomains` cannot scope these: the extension id is not a domain.)
+ * Rules live only for the duration of a job / manifest fetch.
  */
 export async function installReplayRules(
   urls: string[],
@@ -149,6 +138,8 @@ export async function installReplayRules(
       condition: {
         // Hosts of this media (DNR domain match includes subdomains).
         requestDomains: hosts,
+        // Extension-initiated fetches only; -1 = "not from a tab".
+        tabIds: [-1],
         resourceTypes: ["xmlhttprequest", "media", "other"] as unknown as chrome.declarativeNetRequest.ResourceType[],
       },
     }),

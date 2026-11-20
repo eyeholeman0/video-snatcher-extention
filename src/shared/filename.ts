@@ -92,17 +92,3 @@ function safeHostnameLabel(pageUrl: string): string {
     return "";
   }
 }
-
-/** Pick a file extension for the output of a job. */
-export function outputExtension(
-  container: "mp4" | "mkv" | "auto",
-  sourceContainer: string | undefined,
-  audioOnly: boolean,
-): string {
-  if (audioOnly) return "mp3";
-  if (container === "mp4" || container === "mkv") return container;
-  // auto: prefer mp4 unless the source is clearly webm/mkv.
-  const s = (sourceContainer ?? "").toLowerCase();
-  if (s === "webm" || s === "mkv") return "mkv";
-  return "mp4";
-}

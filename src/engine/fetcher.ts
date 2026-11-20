@@ -37,11 +37,16 @@ export async function fetchAppend(
 ): Promise<number> {
   const retries = opts.retries ?? 2;
   let attempt = 0;
+  /** Bytes the current attempt has appended, tracked for the retry guard. */
+  let written = 0;
   for (;;) {
     try {
-      return await fetchOnce(url, writer, opts);
+      return await fetchOnce(url, writer, opts, (n) => (written = n));
     } catch (err) {
-      if (isAbort(err) || attempt >= retries) throw err;
+      // shortcut: no mid-file resume — a retry would re-append the body after
+      // the partial write and corrupt the output, so only clean failures
+      // (nothing written yet) are retried. Upgrade to Range-resume on 206.
+      if (isAbort(err) || written > 0 || attempt >= retries) throw err;
       const delay = RETRY_DELAYS_MS[attempt] ?? 3500;
       attempt++;
       await sleep(delay, opts.signal);
@@ -53,6 +58,7 @@ async function fetchOnce(
   url: string,
   writer: OpfsWriter,
   opts: FetchToWriterOptions,
+  onWritten?: (written: number) => void,
 ): Promise<number> {
   const headers: Record<string, string> = { ...opts.headers };
   if (opts.byteRange) {
@@ -85,6 +91,7 @@ async function fetchOnce(
     if (value) {
       await writer.write(value);
       written += value.byteLength;
+      onWritten?.(written);
       opts.onProgress?.({
         bytesDone: opts.bytesBefore + written,
         bytesTotal: declaredTotal,

@@ -505,7 +505,7 @@ function classifyKind(
   if (m.startsWith("audio/")) return "audio";
   const c = (codecs ?? "").toLowerCase();
   const hasAudioCodec = /(^|[,;\s])(mp4a|ac-3|ec-3|opus|vorbis|mp3|flac|alac)/.test(c);
-  const hasVideoCodec = /(^|[,;\s])(avc|hev|hvc|vp8|vp9|av01|theora|dv[ah])/.test(c);
+  const hasVideoCodec = /(^|[,;\s])(avc|hev|hvc|vp8|vp0?9|av01|theora|dv[ah])/.test(c);
   if (hasVideoCodec && hasAudioCodec) return "muxed";
   if (hasAudioCodec) return "audio";
   return "video";

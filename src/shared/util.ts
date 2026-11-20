@@ -14,15 +14,6 @@ export function hashString(input: string): string {
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
 }
 
-/** Resolve a possibly-relative URL against a base. Returns null on garbage. */
-export function absoluteUrl(url: string, base: string): string | null {
-  try {
-    return new URL(url, base).toString();
-  } catch {
-    return null;
-  }
-}
-
 /** Format bytes for UI: "1.4 GB". */
 export function formatBytes(n: number | undefined): string {
   if (n === undefined || !Number.isFinite(n)) return "";

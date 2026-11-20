@@ -8,7 +8,6 @@
  */
 
 import type { EngineSource } from "../shared/messages.ts";
-import * as opfs from "../shared/opfs.ts";
 
 export interface OutputFile {
   /** Path within OPFS jobs dir: "<jobId>/<filename>". */
@@ -31,10 +30,11 @@ export function rawExtension(source: EngineSource): string {
 }
 
 /**
- * Passthrough finalizer: the raw file becomes the output with the user's
- * basename (extension is honest about the raw container, e.g. .ts for HLS
- * concat). Subtitle sidecars fetched during the fetch phase are returned
- * as additional outputs under their final names.
+ * Passthrough finalizer: the raw file IS the output. The delivered filename
+ * is what chrome.downloads names the saved file — the OPFS name is internal,
+ * so no copy is needed (a multi-GB file must never be duplicated to rename
+ * it). Subtitle sidecars fetched during the fetch phase are returned as
+ * additional outputs under their final names.
  */
 export async function finalizePassthrough(
   jobId: string,
@@ -42,23 +42,6 @@ export async function finalizePassthrough(
   rawName: string,
   subtitleFiles: OutputFile[],
 ): Promise<OutputFile[]> {
-  const ext = rawExtension(source);
-  const filename = `${source.basename}.${ext}`;
-  if (filename === rawName) {
-    return [{ opfsPath: `${jobId}/${rawName}`, filename }, ...subtitleFiles];
-  }
-  const dir = await opfs.jobDir(jobId);
-  const raw = await dir.getFileHandle(rawName);
-  const file = await raw.getFile();
-  const out = await opfs.createWriter(jobId, filename);
-  // stream the raw file through the writer in chunks
-  const reader = file.stream().getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) await out.write(value as Uint8Array);
-  }
-  await out.close();
-  await dir.removeEntry(rawName).catch(() => undefined);
-  return [{ opfsPath: `${jobId}/${filename}`, filename }, ...subtitleFiles];
+  const filename = `${source.basename}.${rawExtension(source)}`;
+  return [{ opfsPath: `${jobId}/${rawName}`, filename }, ...subtitleFiles];
 }

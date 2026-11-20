@@ -38,11 +38,6 @@ const WASM_URL = new URL("../vendor/libav-remux.wasm.wasm", import.meta.url).hre
 
 let factoryPromise: Promise<LibavFactory | null> | null = null;
 
-/** Whether the remux engine is installed (vendor files present). */
-export async function remuxAvailable(): Promise<boolean> {
-  return (await loadFactory()) !== null;
-}
-
 async function loadFactory(): Promise<LibavFactory | null> {
   if (!factoryPromise) {
     factoryPromise = (async () => {

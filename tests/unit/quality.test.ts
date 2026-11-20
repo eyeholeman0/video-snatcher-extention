@@ -46,3 +46,22 @@ test("breaks height ties by bandwidth", () => {
 test("returns undefined for empty variant lists", () => {
   assert.equal(pickPreferredVariant(media([]), "highest"), undefined);
 });
+
+test("audio renditions are only picked when nothing else exists", () => {
+  const audio = (id: string, bandwidth?: number): MediaVariant => ({
+    id,
+    label: id,
+    kind: "audio",
+    url: `https://x/${id}.aac`,
+    bandwidth,
+  });
+  // DASH with a separate audio track: a bounded quality must fall back to
+  // the smallest VIDEO variant, never to a height-less audio rendition.
+  const split = media([variant("v1080", 1080), audio("a-hi", 256), audio("a-lo", 64)]);
+  assert.equal(pickPreferredVariant(split, "720p")?.id, "v1080");
+  assert.equal(pickPreferredVariant(split, "highest")?.id, "v1080");
+
+  // Audio-only media still resolves.
+  const audioOnly = media([audio("a-hi", 256), audio("a-lo", 64)]);
+  assert.equal(pickPreferredVariant(audioOnly, "highest")?.id, "a-hi");
+});

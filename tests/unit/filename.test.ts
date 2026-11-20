@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
   deriveBasename,
   expandTemplate,
-  outputExtension,
   sanitizeFilename,
 } from "../../src/shared/filename.ts";
 import type { MediaRecord } from "../../src/shared/types.ts";
@@ -54,11 +53,4 @@ test("expandTemplate strips separators left by empty placeholders", () => {
 
 test("deriveBasename sanitizes the expansion", () => {
   assert.equal(deriveBasename("%title", media({ title: "a/b:c" })), "a_b_c");
-});
-
-test("outputExtension", () => {
-  assert.equal(outputExtension("auto", "mp4", false), "mp4");
-  assert.equal(outputExtension("auto", "webm", false), "mkv");
-  assert.equal(outputExtension("mkv", "mp4", false), "mkv");
-  assert.equal(outputExtension("auto", "mp4", true), "mp3");
 });

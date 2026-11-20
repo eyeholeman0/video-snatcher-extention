@@ -120,15 +120,16 @@ export function classify(
   // /hls/seg001.ts are not playlists.
   const isMediaFile = SEGMENT_EXT.test(path) || PROGRESSIVE_EXT.test(path);
 
-  // Manifests: content-type is authoritative; otherwise a stream hint
-  // ANYWHERE in the URL. Real players hide playlists behind extension-less
-  // API URLs (?format=m3u8, /api/hls, …) served with generic content types —
-  // loose URL matching is exactly how Video Download Helper catches them.
+  // Manifests: content-type is authoritative; otherwise a stream hint as a
+  // whole path segment or query value. Real players hide playlists behind
+  // extension-less API URLs (?format=m3u8, /api/hls, …) served with generic
+  // content types — that is exactly how Video Download Helper catches them.
+  // The token must be delimited, so …/dash-cam-footage.jpg is not a manifest.
   if (type.includes("mpegurl")) return "hls";
   if (type.includes("dash")) return "dash";
   if (!isMediaFile) {
-    if (/\b(m3u8|mpegurl|hls)\b/i.test(url)) return "hls";
-    if (/\b(mpd|dash)\b/i.test(url)) return "dash";
+    if (/(^|[/?&=.])(m3u8|mpegurl|hls)([/?&=.#]|$)/i.test(url)) return "hls";
+    if (/(^|[/?&=.])(mpd|dash)([/?&=.#]|$)/i.test(url)) return "dash";
   }
 
   // Segmented sub-resources of a stream we already track via the manifest.

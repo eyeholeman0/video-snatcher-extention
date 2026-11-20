@@ -282,6 +282,9 @@ function repUrl(rep: DashRepresentation): string {
  *  - records whose tab navigated away mid-detection are dropped.
  */
 async function registerWithDedup(record: MediaRecord, generation: number): Promise<void> {
+  // Stale check FIRST: this run may have started before the tab navigated,
+  // and it must not delete fresh records from the page the tab is on now.
+  if (generation !== registry.generation(record.tabId)) return;
   const siblings = await registry.forTab(record.tabId);
   const variantUrls = new Set(record.variants.map((v) => v.url));
 
