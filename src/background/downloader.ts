@@ -22,18 +22,37 @@ import type {
 } from "../shared/messages.ts";
 import { deriveBasename, sanitizeFilename } from "../shared/filename.ts";
 import { hashString } from "../shared/util.ts";
+import { expandSegments, parseMpd } from "../shared/mpd.ts";
 import * as opfs from "../shared/opfs.ts";
-import { clearAllReplayRules, installReplayRules, splitHeaders } from "./headers.ts";
+import { fetchText } from "../engine/fetcher.ts";
+import { followToMediaPlaylist } from "../engine/run.ts";
+import {
+  clearAllReplayRules,
+  installReplayRules,
+  removeReplayRules,
+  splitHeaders,
+} from "./headers.ts";
 import { history } from "./history.ts";
-import { sendToOffscreen } from "./offscreen.ts";
+import { isEngineAlive, sendToOffscreen } from "./offscreen.ts";
 import { registry } from "./registry.ts";
 import { settings } from "./settings.ts";
 
 const STORAGE_KEY = "download_jobs";
 
+/** Budget for the manifest probe that widens header replay to segment hosts. */
+const PROBE_TIMEOUT_MS = 8_000;
+
+let jobSeq = 0;
+
+/** Unique even for two starts in the same millisecond (key auto-repeat). */
+function makeJobId(mediaId: string, variantId: string): string {
+  return `job_${hashString(`${mediaId}|${variantId}|${Date.now()}`)}_${++jobSeq}`;
+}
+
 export class DownloadManager {
   #jobs = new Map<string, DownloadJob>();
-  #loaded = false;
+  /** Shared load promise: concurrent callers must not clobber each other. */
+  #loadPromise: Promise<void> | null = null;
   /**
    * Jobs currently occupying a concurrency slot. A Set, not a counter:
    * every terminal path (done, error, cancel) deletes its id, and deletes
@@ -50,32 +69,85 @@ export class DownloadManager {
   #pageFetches = new Map<string, { tabId: number; frameId: number }>();
   #listeners = new Set<() => void>();
 
+  constructor() {
+    // Registered at construction (module load, top level): a download
+    // completion event must never arrive before the listener exists —
+    // chrome.downloads does not buffer, and this worker may have been woken
+    // by that very download.
+    chrome.downloads.onChanged.addListener((delta) => {
+      void this.#onDownloadChanged(delta).catch((err) =>
+        console.warn("[video-snatcher] download tracking failed", err),
+      );
+    });
+  }
+
   onChange(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
 
+  /**
+   * Startup (every service-worker cold start). Job state lives in
+   * chrome.storage.session, but the in-memory bookkeeping (queue slots,
+   * download-id mapping, DNR rule cleanups) must be rebuilt from it — and a
+   * running job is only "interrupted" when the ENGINE is gone. The offscreen
+   * engine outlives the service worker, so a worker restart mid-download
+   * must not kill work that is still going (or its result is dropped and the
+   * finished file never lands).
+   */
   async init(): Promise<void> {
     await this.#load();
-    // Recover from a crash: clear stale DNR rules and orphaned OPFS dirs.
-    await clearAllReplayRules();
+    // Orphaned OPFS dirs from a crash go first; known jobs keep their files.
     const known = new Set([...this.#jobs.values()].map((j) => `${j.id}`));
     for (const jobId of await opfs.listJobs()) {
       if (!known.has(jobId)) await opfs.removeJob(jobId);
     }
-    // Jobs that were "downloading" when the worker died cannot resume in v1.
-    for (const job of this.#jobs.values()) {
-      if (job.status === "downloading" || job.status === "finalizing") {
-        job.status = "error";
-        job.error = "interrupted by browser restart";
+
+    const hasRunning = [...this.#jobs.values()].some(
+      (j) => j.status === "downloading" || j.status === "finalizing",
+    );
+    const engineAlive = hasRunning && (await isEngineAlive());
+    if (engineAlive) {
+      // Hand the live work back to the in-memory bookkeeping.
+      for (const job of this.#jobs.values()) {
+        if (job.status !== "downloading" && job.status !== "finalizing") continue;
+        this.#activeJobs.add(job.id);
+        if (job.browserDownloadId !== undefined) {
+          // shortcut: the sidecar count is lost on restart — the first
+          // completion event ends the job; the extra outputs still land.
+          this.#byBrowserId.set(job.browserDownloadId, job.id);
+        }
+        // The original cleanup closures died with the old worker; rebuild
+        // them from the persisted rule ids so the rules still get removed.
+        const ruleIds = job.replayRuleIds ?? [];
+        if (ruleIds.length > 0) {
+          this.#ruleCleanups.set(job.id, () => removeReplayRules(ruleIds));
+        }
       }
-    }
-    await this.#persist();
-    chrome.downloads.onChanged.addListener((delta) => {
-      this.#onDownloadChanged(delta).catch((err) =>
-        console.warn("[video-snatcher] download tracking failed", err),
+      // Rules that belong to no live job (hover previews, crashes) have no
+      // cleanup left to run — their closure died with the old worker.
+      const liveIds = new Set(
+        [...this.#jobs.values()].flatMap((j) => j.replayRuleIds ?? []),
       );
-    });
+      const stale = (await chrome.declarativeNetRequest.getSessionRules())
+        .map((r) => r.id)
+        .filter((id) => !liveIds.has(id));
+      await removeReplayRules(stale);
+    } else {
+      // No engine means the work really is lost (crash / browser restart).
+      await clearAllReplayRules();
+      for (const job of this.#jobs.values()) {
+        if (job.status === "downloading" || job.status === "finalizing") {
+          job.status = "error";
+          job.error = "interrupted (the engine stopped before it could finish)";
+        }
+      }
+      await this.#persist();
+    }
+
+    // Jobs left "queued" before a restart must still run. The queue slot set
+    // is empty on a cold start, so without this pump the queue dead-ends.
+    void this.#pump();
   }
 
   jobs(): DownloadJob[] {
@@ -89,8 +161,9 @@ export class DownloadManager {
     tabId: number,
     pageUrl: string,
   ): Promise<DownloadJob> {
+    await this.#load(); // a cold worker must not overwrite unloaded state
     const job: DownloadJob = {
-      id: `job_${hashString(`${mediaId}|${variantId}|${Date.now()}`)}`,
+      id: makeJobId(mediaId, variantId),
       mediaId,
       variantId,
       tabId,
@@ -117,6 +190,7 @@ export class DownloadManager {
   }
 
   async cancelJob(jobId: string): Promise<void> {
+    await this.#load(); // a cold worker must not overwrite unloaded state
     const job = this.#jobs.get(jobId);
     if (!job) return;
     if (job.status === "queued") {
@@ -157,6 +231,7 @@ export class DownloadManager {
    * Only terminal jobs are ever removed — active work keeps its queue slot.
    */
   async clearJobs(status: JobStatus): Promise<void> {
+    await this.#load(); // a cold worker must not overwrite unloaded state
     let changed = false;
     for (const [id, job] of [...this.#jobs]) {
       if (job.status !== status || this.#activeJobs.has(id)) continue;
@@ -177,6 +252,7 @@ export class DownloadManager {
 
   /** Route engine messages (called from the runtime router). */
   async handleEngineMessage(message: OffscreenToSw): Promise<void> {
+    await this.#load(); // the wake event can arrive before init() has loaded
     switch (message.type) {
       case "engine:progress": {
         const job = this.#jobs.get(message.payload.jobId);
@@ -293,6 +369,7 @@ export class DownloadManager {
   }
 
   async #run(job: DownloadJob): Promise<void> {
+    await this.#load(); // a cold worker must not overwrite unloaded state
     const media = await registry.findAnywhere(job.mediaId);
     if (!media) throw new Error("media no longer available");
     registry.protect(media.id); // never evicted while the job runs
@@ -300,14 +377,33 @@ export class DownloadManager {
 
     // Replay forbidden headers (Cookie/Referer/Origin/UA) onto the engine's
     // own fetches for the duration of the job.
-    const dnrHeaders = splitHeaders(media.requestHeaders ?? {}).dnrHeaders;
+    const { fetchHeaders, dnrHeaders } = splitHeaders(media.requestHeaders ?? {});
     const replayUrls = [
       source.masterUrl,
       source.variantUrl,
       source.audioUrl,
       ...source.subtitleUrls.map((s) => s.url),
     ].filter((u): u is string => !!u);
-    this.#ruleCleanups.set(job.id, await installReplayRules(replayUrls, dnrHeaders));
+    const rules = await installReplayRules(replayUrls, dnrHeaders);
+    job.replayRuleIds = rules.ruleIds;
+    this.#ruleCleanups.set(job.id, rules.cleanup);
+
+    // Segments/keys usually live on another host than the manifest (split
+    // CDN layout) — widen the replay rules to cover it once the manifest is
+    // known, or the fetch() calls cannot carry the forbidden headers there.
+    const extra = await extraReplayUrls(source, fetchHeaders);
+    if (extra.length > 0) {
+      const extraRules = await installReplayRules(extra, dnrHeaders);
+      if (extraRules.ruleIds.length > 0) {
+        job.replayRuleIds = [...(job.replayRuleIds ?? []), ...extraRules.ruleIds];
+        const prev = this.#ruleCleanups.get(job.id) ?? (async () => undefined);
+        this.#ruleCleanups.set(job.id, async () => {
+          await extraRules.cleanup();
+          await prev();
+        });
+      }
+    }
+    await this.#persist(); // rule ids must survive a worker restart
 
     // Page-identity transport for progressive media: the frame that played
     // the video fetches it (anti-leech hosts block extension-flavored
@@ -456,7 +552,12 @@ export class DownloadManager {
   }
 
   async #onDownloadChanged(delta: chrome.downloads.DownloadDelta): Promise<void> {
-    const jobId = this.#byBrowserId.get(delta.id);
+    await this.#load(); // events can arrive before init() has loaded/restored
+    // The in-memory map covers the live path; the persisted browserDownloadId
+    // is the fallback for events that raced a worker restart.
+    const jobId =
+      this.#byBrowserId.get(delta.id) ??
+      [...this.#jobs.values()].find((j) => j.browserDownloadId === delta.id)?.id;
     if (!jobId) return;
     const job = this.#jobs.get(jobId);
     if (!job) return;
@@ -516,12 +617,20 @@ export class DownloadManager {
     void this.#pump();
   }
 
-  async #load(): Promise<void> {
-    if (this.#loaded) return;
-    const data = await chrome.storage.session.get(STORAGE_KEY);
-    const raw = (data[STORAGE_KEY] ?? []) as DownloadJob[];
-    this.#jobs = new Map(raw.map((j) => [j.id, j]));
-    this.#loaded = true;
+  #load(): Promise<void> {
+    if (!this.#loadPromise) {
+      const load = (async () => {
+        const data = await chrome.storage.session.get(STORAGE_KEY);
+        const raw = (data[STORAGE_KEY] ?? []) as DownloadJob[];
+        this.#jobs = new Map(raw.map((j) => [j.id, j]));
+      })();
+      // A rejected load must not poison every later call — retry next time.
+      this.#loadPromise = load.catch((err) => {
+        this.#loadPromise = null;
+        throw err;
+      });
+    }
+    return this.#loadPromise;
   }
 
   async #persist(): Promise<void> {
@@ -534,6 +643,53 @@ export class DownloadManager {
 }
 
 // ── EngineSource assembly ────────────────────────────────────────────────
+
+/**
+ * Segment/key URLs of a stream, to widen the DNR header-replay rules beyond
+ * the manifest hosts (CDNs often serve media from another host, and fetch()
+ * cannot set Cookie/Referer/Origin itself). Best-effort: an unfetchable
+ * manifest leaves the rules at manifest scope — the engine reports (or
+ * survives) the real failure itself.
+ */
+export async function extraReplayUrls(
+  source: EngineSource,
+  headers: Record<string, string>,
+): Promise<string[]> {
+  const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+  const urls: string[] = [];
+  if (source.mediaKind === "hls") {
+    for (const url of [source.variantUrl, source.audioUrl].filter((u): u is string => !!u)) {
+      // Per-rendition try: one unfetchable playlist must not drop the
+      // segment hosts already collected for the others.
+      try {
+        const { playlist, followed } = await followToMediaPlaylist(url, headers, signal);
+        urls.push(...followed);
+        if (playlist.initSegment) urls.push(playlist.initSegment.url);
+        urls.push(...playlist.segments.map((s) => s.url));
+        urls.push(...playlist.segments.map((s) => s.key?.uri).filter((u): u is string => !!u));
+      } catch {
+        /* this rendition is unfetchable here — the engine handles it */
+      }
+    }
+  } else if (source.mediaKind === "dash") {
+    try {
+      const mpd = parseMpd(await fetchText(source.masterUrl, headers, signal), source.masterUrl);
+      for (const rep of mpd.representations) {
+        try {
+          // One substitution is enough: only the host matters.
+          const { init, segments } = expandSegments(rep.source, rep, { maxSegments: 1 });
+          if (init) urls.push(init.url);
+          urls.push(...segments.map((s) => s.url));
+        } catch {
+          /* unexpandable source (live) — the engine handles the failure */
+        }
+      }
+    } catch {
+      /* manifest unfetchable here — leave the rules at manifest scope */
+    }
+  }
+  return urls;
+}
 
 export async function buildEngineSource(
   media: MediaRecord,

@@ -69,7 +69,15 @@ export async function detectMedia(candidate: DetectionCandidate): Promise<void> 
   const last = recent.get(recentKey);
   if (last && Date.now() - last < RECENT_TTL_MS) return;
   recent.set(recentKey, Date.now());
-  if (recent.size > 500) recent.clear();
+  if (recent.size > 500) {
+    // Trim the oldest half (Map keeps insertion order) instead of wiping
+    // every tab's marks — a busy multi-tab session must not reset its dedup.
+    let drop = 250;
+    for (const key of recent.keys()) {
+      if (drop-- <= 0) break;
+      recent.delete(key);
+    }
+  }
 
   try {
     const record =
@@ -77,13 +85,14 @@ export async function detectMedia(candidate: DetectionCandidate): Promise<void> 
         ? await buildProgressiveRecord(candidate, id)
         : await buildManifestRecord(candidate, id);
 
-    const registered = await registerWithDedup(record, candidate.generation);
-    if (!registered) {
+    const outcome = await registerWithDedup(record, candidate.generation);
+    if (outcome === "stale") {
       // Stale run (the tab moved on): release the mark so a sniff on the
       // page the tab is on now can retry instead of eating the TTL window.
       recent.delete(recentKey);
       return;
     }
+    if (outcome === "skipped") return; // child playlist of a known master
     logDetection("detect:registered", {
       id,
       url: candidate.url,
@@ -111,7 +120,7 @@ async function enrichAfterRegister(
   try {
     const meta = await grabPageMetadata(record.tabId, record.masterUrl);
     const probed =
-      record.kind === "hls" && !meta?.duration
+      record.kind === "hls" && !record.duration && !meta?.duration
         ? await probeHlsDuration(record, candidate)
         : undefined;
     const enriched: MediaRecord = {
@@ -130,7 +139,11 @@ async function enrichAfterRegister(
       return;
     }
     // Same generation gate as the original registration: enrichment must not
-    // outlive the page that produced it.
+    // outlive the page that produced it. And it must not CREATE a record —
+    // a master registered in the meantime may have evicted this one as its
+    // child playlist (or the TTL may have pruned it), and re-adding would
+    // resurrect it as a duplicate.
+    if (!(await registry.findAnywhere(record.id))) return;
     await registry.add(enriched, candidate.generation);
     logDetection("detect:enriched", {
       id: record.id,
@@ -270,7 +283,7 @@ async function fetchTextHybrid(url: string, candidate: DetectionCandidate): Prom
     }
   }
 
-  const cleanup = await installReplayRules([url], dnrHeaders);
+  const cleanup = (await installReplayRules([url], dnrHeaders)).cleanup;
   try {
     const response = await fetch(url, { headers: fetchHeaders, credentials: "include" });
     if (!response.ok) {
@@ -445,27 +458,31 @@ function repUrl(rep: DashRepresentation): string {
   return rep.source.mediaTemplate;
 }
 
+/** What registerWithDedup did with the record — enrichment runs only on "added". */
+type RegisterOutcome = "added" | "skipped" | "stale";
+
 /**
  * Parent/child dedup:
  *  - a media playlist that is a variant of an already-known master is skipped;
  *  - registering a master evicts child records that match its variants;
  *  - records whose tab navigated away mid-detection are dropped.
- * Returns false only for the stale (navigated-away) case, so the caller can
- * release its dedup mark and retry on a later sniff.
+ * "stale" lets the caller release its dedup mark and retry on a later sniff;
+ * "skipped" must NOT be enriched — re-adding the record would duplicate the
+ * master's entry in the media list.
  */
-async function registerWithDedup(record: MediaRecord, generation: number): Promise<boolean> {
+async function registerWithDedup(record: MediaRecord, generation: number): Promise<RegisterOutcome> {
   // Stale check FIRST: this run may have started before the tab navigated,
   // and it must not delete fresh records from the page the tab is on now.
   if (generation !== registry.generation(record.tabId)) {
     logDetection("detect:dropped-stale", { id: record.id, url: record.masterUrl });
-    return false;
+    return "stale";
   }
   const siblings = await registry.forTab(record.tabId);
   const variantUrls = new Set(record.variants.map((v) => v.url));
 
   if (record.kind === "hls" && siblings.some((s) => s.variants.some((v) => v.url === record.masterUrl))) {
     logDetection("detect:skipped-child-playlist", { url: record.masterUrl });
-    return true; // child playlist of a known master
+    return "skipped"; // child playlist of a known master
   }
   for (const sibling of siblings) {
     if (sibling.id !== record.id && variantUrls.has(sibling.masterUrl)) {
@@ -474,7 +491,7 @@ async function registerWithDedup(record: MediaRecord, generation: number): Promi
     }
   }
   await registry.add(record, generation);
-  return true;
+  return "added";
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────

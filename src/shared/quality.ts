@@ -7,7 +7,7 @@ import type { MediaRecord, MediaVariant, Settings } from "./types.ts";
 
 /** Pick the best variant for a quality preference ("highest" | "1080p" | …). */
 export function pickPreferredVariant(
-  media: MediaRecord,
+  media: Pick<MediaRecord, "variants">,
   quality: Settings["preferredQuality"],
 ): MediaVariant | undefined {
   // Audio renditions carry no height, so they sort as 0 and would win a

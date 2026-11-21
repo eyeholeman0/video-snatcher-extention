@@ -324,4 +324,28 @@ writeFileSync(
   "utf8",
 );
 
+// Master + its child media playlist requested by the same page, with page
+// metadata (og:image). The child must NOT survive as a second media card:
+// parent/child dedup covers both registration orders (skip / evict), and
+// metadata enrichment must never resurrect it.
+writeFileSync(
+  join(fixtures, "pages", "hls-dup.html"),
+  `<!doctype html>
+<html><head><meta charset="utf-8"><title>HLS dup fixture</title>
+<meta property="og:image" content="og.png"></head>
+<body>
+  <h1>HLS master + child fixture</h1>
+  <script>
+    Promise.all([
+      fetch("/hls/master.m3u8").then((r) => r.text()),
+      fetch("/hls/vod.m3u8").then((r) => r.text()),
+    ]).then(() => {
+      document.title = "HLS dup fixture loaded";
+    });
+  </script>
+</body></html>
+`,
+  "utf8",
+);
+
 console.log(`fixtures written to ${fixtures}`);

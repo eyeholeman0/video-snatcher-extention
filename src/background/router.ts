@@ -86,10 +86,6 @@ async function dispatch(message: UiMessage): Promise<SwToUi | void> {
     case "ui:clearHistory":
       await history.clear();
       return { type: "sw:history", payload: { entries: await history.all() } };
-    case "ui:deleteFile": {
-      await history.remove(message.payload.entryId);
-      return { type: "sw:history", payload: { entries: await history.all() } };
-    }
 
     // ── offscreen engine → SW ────────────────────────────────────────
     case "engine:progress":

@@ -17,7 +17,8 @@ const ENTRY_TTL_MS = 30 * 60 * 1000;
 
 export class MediaRegistry {
   #tabs = new Map<number, Map<string, MediaRecord>>();
-  #loaded = false;
+  /** Shared load promise: concurrent callers must not clobber each other. */
+  #loadPromise: Promise<void> | null = null;
   /** Media referenced by active download jobs — never evicted. */
   // shortcut: one job per media id — a second job for the same media is not
   // refcounted, so the first to finish re-enables eviction. Upgrade to a
@@ -43,14 +44,22 @@ export class MediaRegistry {
     this.#generation.set(tabId, this.generation(tabId) + 1);
   }
 
-  async load(): Promise<void> {
-    if (this.#loaded) return;
-    const data = await chrome.storage.session.get(STORAGE_KEY);
-    const raw = data[STORAGE_KEY] as [number, MediaRecord[]][] | undefined;
-    this.#tabs = new Map(
-      (raw ?? []).map(([tabId, records]) => [tabId, new Map(records.map((r) => [r.id, r]))]),
-    );
-    this.#loaded = true;
+  load(): Promise<void> {
+    if (!this.#loadPromise) {
+      const load = (async () => {
+        const data = await chrome.storage.session.get(STORAGE_KEY);
+        const raw = data[STORAGE_KEY] as [number, MediaRecord[]][] | undefined;
+        this.#tabs = new Map(
+          (raw ?? []).map(([tabId, records]) => [tabId, new Map(records.map((r) => [r.id, r]))]),
+        );
+      })();
+      // A rejected load must not poison every later call — retry next time.
+      this.#loadPromise = load.catch((err) => {
+        this.#loadPromise = null;
+        throw err;
+      });
+    }
+    return this.#loadPromise;
   }
 
   onChange(listener: (tabId: number) => void): () => void {

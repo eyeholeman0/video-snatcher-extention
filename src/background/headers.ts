@@ -22,7 +22,6 @@ const CAPTURED = new Set([
   "authorization",
   "accept",
   "accept-language",
-  "range",
 ]);
 
 /** Forbidden for fetch(); must be replayed through DNR. */
@@ -77,7 +76,6 @@ export function splitHeaders(headers: Record<string, string>): {
   const dnrHeaders: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
     const key = name.toLowerCase();
-    if (key === "range") continue; // engine manages Range itself
     if (VIA_DNR.has(key)) dnrHeaders[key] = value;
     else fetchHeaders[key] = value;
   }
@@ -102,9 +100,16 @@ function hostsForDnr(urls: string[]): string[] {
   return [...hosts];
 }
 
+/** Installed replay rules: their ids (persisted so a restarted worker can
+ *  re-bind cleanup) plus the cleanup fn that removes them. */
+export interface ReplayRules {
+  ruleIds: number[];
+  cleanup: () => Promise<void>;
+}
+
 /**
  * Install DNR session rules that set the given request headers on requests
- * to the media hosts. Returns a cleanup fn.
+ * to the media hosts. Returns the rule ids and a cleanup fn.
  *
  * Scoping: `tabIds: [-1]` matches requests that do not originate from a tab
  * — i.e. exactly this extension's own fetches (service worker + offscreen
@@ -116,11 +121,11 @@ function hostsForDnr(urls: string[]): string[] {
 export async function installReplayRules(
   urls: string[],
   dnrHeaders: Record<string, string>,
-): Promise<() => Promise<void>> {
+): Promise<ReplayRules> {
   const hosts = hostsForDnr(urls);
   const headerEntries = Object.entries(dnrHeaders);
   if (hosts.length === 0 || headerEntries.length === 0) {
-    return async () => undefined;
+    return { ruleIds: [], cleanup: async () => undefined };
   }
 
   const ruleIdBase = await nextRuleIdBase(headerEntries.length);
@@ -147,11 +152,15 @@ export async function installReplayRules(
 
   await chrome.declarativeNetRequest.updateSessionRules({ addRules: rules });
 
-  return async () => {
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: rules.map((r) => r.id),
-    });
-  };
+  const ruleIds = rules.map((r) => r.id);
+  return { ruleIds, cleanup: () => removeReplayRules(ruleIds) };
+}
+
+/** Remove previously installed replay rules by id (used to rebind after a
+ *  service-worker restart, when the original cleanup closures are gone). */
+export async function removeReplayRules(ruleIds: number[]): Promise<void> {
+  if (ruleIds.length === 0) return;
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: ruleIds });
 }
 
 /** Clear any replay rules left over from a crashed job. */

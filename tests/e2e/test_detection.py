@@ -46,6 +46,22 @@ def test_detects_dash(page, fixture_server, service_worker, ext_id):
     expect(card.locator(".media-meta")).to_contain_text("0:03")
 
 
+def test_child_playlist_is_not_a_duplicate(page, fixture_server, service_worker, ext_id):
+    """A player fetching a master AND its child media playlist (plus page
+    metadata) must yield exactly one media card. The child used to come
+    back as a duplicate via metadata enrichment after dedup skipped it."""
+    page.goto(f"{fixture_server}/pages/hls-dup.html")
+    tab_id = tab_id_for(page, service_worker)
+
+    wait_for_media(page, ext_id, tab_id)
+    # Enrichment lands asynchronously after registration — give the
+    # (formerly) duplicate re-add time to happen before counting.
+    page.wait_for_timeout(2500)
+    page.reload()  # re-render from the current broadcast state
+    page.wait_for_timeout(500)
+    assert page.locator(".media-card").count() == 1, "child playlist duplicated the master"
+
+
 def test_detects_hls_from_player_api_url(page, fixture_server, service_worker, ext_id):
     """Real players hide manifests behind extension-less API URLs
     (?format=m3u8, generic content type) — only URL sniffing catches them."""

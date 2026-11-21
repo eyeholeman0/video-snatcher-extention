@@ -103,16 +103,32 @@ def context(built_extension: Path, tmp_path_factory: pytest.TempPathFactory):
         ctx.close()
 
 
-@pytest.fixture(scope="session")
+def live_sw(context: BrowserContext, timeout_s: float = 30.0):
+    """The extension's service worker, alive right now.
+
+    Re-resolved per call: a killed worker's Worker object never recovers,
+    and an idle-suspended one fails evaluate() until it restarts.
+    """
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        for sw in context.service_workers:
+            try:
+                sw.evaluate("1")
+                return sw
+            except Exception:
+                pass  # dead or restarting
+        time.sleep(0.25)
+    raise AssertionError("no live extension service worker")
+
+
+@pytest.fixture()
 def service_worker(context: BrowserContext):
-    sw = context.service_workers[0] if context.service_workers else None
-    assert sw is not None, "extension service worker not found"
-    return sw
+    return live_sw(context)
 
 
 @pytest.fixture(scope="session")
-def ext_id(service_worker) -> str:
-    return service_worker.url.split("/")[2]
+def ext_id(built_extension: Path, context: BrowserContext) -> str:
+    return live_sw(context).url.split("/")[2]
 
 
 @pytest.fixture(autouse=True)

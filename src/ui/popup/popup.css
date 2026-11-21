@@ -25,8 +25,11 @@
 
 body {
   width: 380px;
-  max-height: 580px;
-  overflow-y: auto;
+  /* 588 + 12px bottom padding = 600, Chrome's popup height cap. */
+  max-height: 588px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   margin: 0;
   padding: 0 12px 12px;
   background: var(--bg);
@@ -38,11 +41,28 @@ header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  position: sticky;
-  top: 0;
-  background: var(--bg);
   padding: 10px 0 6px;
-  z-index: 1;
+}
+
+/* Everything but Downloads scrolls; the jobs section is pinned below. */
+#scroll-area {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+#jobs-section {
+  /* flex-shrink: 0 — the scrollable #jobs-list has no intrinsic min-height,
+     so without this the pinned panel squishes when both lists are long. */
+  flex-shrink: 0;
+  border-top: 1px solid var(--card);
+  padding-top: 6px;
+}
+
+#jobs-list {
+  /* Cap so many finished rows can't starve the detected-media list above. */
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 h1 {

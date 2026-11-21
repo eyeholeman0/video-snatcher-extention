@@ -43,15 +43,6 @@ export class HistoryStore {
     return this.#enqueue(() => chrome.storage.local.set({ [STORAGE_KEY]: [] }));
   }
 
-  async remove(entryId: string): Promise<void> {
-    return this.#enqueue(async () => {
-      const entries = await this.all();
-      await chrome.storage.local.set({
-        [STORAGE_KEY]: entries.filter((e) => e.id !== entryId),
-      });
-    });
-  }
-
   #enqueue(work: () => Promise<void>): Promise<void> {
     const run = this.#queue.then(work);
     this.#queue = run.catch(() => undefined);

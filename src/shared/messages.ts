@@ -31,10 +31,6 @@ export type UiToSw =
   | { type: "ui:updateSettings"; payload: Partial<Settings> }
   | { type: "ui:getHistory"; payload: Record<string, never> }
   | { type: "ui:clearHistory"; payload: Record<string, never> }
-  | {
-      type: "ui:deleteFile";
-      payload: { entryId: string };
-    }
   | { type: "ui:requestPreview"; payload: { mediaId: string } }
   | { type: "ui:releasePreview"; payload: { mediaId: string } }
   /** Clear the detected-media list; `tabId` targets the popup's tab. */

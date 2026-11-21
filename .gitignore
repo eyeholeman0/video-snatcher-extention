@@ -24,3 +24,4 @@ tests/fixtures/
 Thumbs.db
 .DS_Store
 *.log
+_screen.png

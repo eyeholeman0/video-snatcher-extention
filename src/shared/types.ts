@@ -130,6 +130,12 @@ export interface DownloadJob {
   error?: string;
   startedAt: number;
   finishedAt?: number;
+  /**
+   * DNR header-replay rule ids installed for this job. Persisted so a
+   * restarted service worker can re-bind their cleanup (the original
+   * closures died with the old worker).
+   */
+  replayRuleIds?: number[];
 }
 
 /** User settings persisted in chrome.storage.local. */

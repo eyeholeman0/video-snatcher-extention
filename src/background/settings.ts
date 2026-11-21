@@ -8,12 +8,6 @@ const STORAGE_KEY = "settings";
 
 export class SettingsStore {
   #cache: Settings | null = null;
-  #listeners = new Set<(settings: Settings) => void>();
-
-  onChange(listener: (settings: Settings) => void): () => void {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  }
 
   async get(): Promise<Settings> {
     if (this.#cache) return this.#cache;
@@ -28,7 +22,6 @@ export class SettingsStore {
     const next: Settings = { ...current, ...patch };
     this.#cache = next;
     await chrome.storage.local.set({ [STORAGE_KEY]: next });
-    for (const listener of this.#listeners) listener(next);
     return next;
   }
 }

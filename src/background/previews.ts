@@ -63,7 +63,7 @@ export class PreviewManager {
     // Replay captured headers (Referer/Cookie/…) like downloads do, so
     // hotlink-protected streams can be previewed too. Scoped to this media;
     // released with the preview.
-    const releaseRules = await installReplayRules(
+    const { cleanup: releaseRules } = await installReplayRules(
       [media.masterUrl, variant.url],
       dnrHeaders,
     );

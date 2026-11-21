@@ -10,10 +10,12 @@
  * No chrome.* APIs — this module runs in a dedicated Worker.
  */
 
-import { parseM3u8, type HlsKey, type HlsMediaPlaylist, type HlsSegment } from "../shared/m3u8.ts";
+import { parseM3u8, type HlsKey, type HlsMasterPlaylist, type HlsMediaPlaylist, type HlsSegment } from "../shared/m3u8.ts";
 import { expandSegments, parseMpd, type DashRepresentation, type DashSegmentRef } from "../shared/mpd.ts";
 import type { EngineSource } from "../shared/messages.ts";
 import * as opfs from "../shared/opfs.ts";
+import { pickPreferredVariant } from "../shared/quality.ts";
+import type { MediaVariant } from "../shared/types.ts";
 import {
   abortError,
   appendPageStream,
@@ -161,10 +163,10 @@ async function fetchHls(
   signal: AbortSignal,
   hooks: RunHooks,
 ): Promise<void> {
-  const playlist = await loadMediaPlaylist(source, source.variantUrl, signal);
+  const playlist = await loadMediaPlaylist(source.variantUrl, source.headers, signal);
   let audioPlaylist: HlsMediaPlaylist | undefined;
   if (audioWriter && source.audioUrl) {
-    audioPlaylist = await loadMediaPlaylist(source, source.audioUrl, signal);
+    audioPlaylist = await loadMediaPlaylist(source.audioUrl, source.headers, signal);
   }
 
   // Video and audio passes share one progress bar and one byte counter:
@@ -226,14 +228,10 @@ async function appendHlsSegments(
     const key = segment.key;
     if (key) {
       // Encrypted segment: buffer → decrypt → append (segments are small).
-      // IV = the segment's media sequence number (RFC 8216 §5.2), which is
-      // the plan index offset by the playlist's EXT-X-MEDIA-SEQUENCE — the
-      // init segment sits at plan index 0 but is not part of the sequence.
-      const seq = playlist.mediaSequence + index - (playlist.initSegment ? 1 : 0);
-      const iv = key.iv ? hexToIv(key.iv) : sequenceIv(seq);
       // Resolve the key first: an unsupported method must fail the job
       // before the segment body is downloaded.
       const aesKey = await keyFor(key, keyCache, source, signal);
+      const iv = segmentIv(playlist, index, key);
       const encrypted = await fetchBytes(segment.url, source.headers, signal);
       const plain = await aesCbcDecrypt(encrypted, aesKey, iv);
       await writer.write(plain);
@@ -254,23 +252,54 @@ async function appendHlsSegments(
   return bytesBefore;
 }
 
-/** Fetch a media playlist; follow one master level if needed. */
-async function loadMediaPlaylist(
-  source: EngineSource,
+/**
+ * Fetch a media playlist, following one master level when the SW handed us a
+ * master URL (bare records). The variant is picked with the shared quality
+ * rule ("highest"): the "default" variant of a bare record stands for the
+ * whole stream, and the first master entry is usually the WORST quality.
+ * Returns the playlist plus every URL fetched on the way (the service worker
+ * widens its DNR header-replay rules with them).
+ */
+export async function followToMediaPlaylist(
   playlistUrl: string,
+  headers: Record<string, string>,
   signal: AbortSignal,
-): Promise<HlsMediaPlaylist> {
-  const text = await fetchText(playlistUrl, source.headers, signal);
+): Promise<{ playlist: HlsMediaPlaylist; followed: string[] }> {
+  const text = await fetchText(playlistUrl, headers, signal);
   const playlist = parseM3u8(text, playlistUrl);
-  if (playlist.kind === "media") return playlist;
-
-  // The SW handed us a master URL (e.g. single-variant master).
-  const variant = playlist.variants[0];
+  if (playlist.kind === "media") return { playlist, followed: [playlistUrl] };
+  const variant = pickHlsVariant(playlist);
   if (!variant) throw new Error("empty HLS master playlist");
-  const subText = await fetchText(variant.url, source.headers, signal);
+  const subText = await fetchText(variant.url, headers, signal);
   const sub = parseM3u8(subText, variant.url);
   if (sub.kind !== "media") throw new Error("unexpected nested HLS master playlist");
-  return sub;
+  return { playlist: sub, followed: [playlistUrl, variant.url] };
+}
+
+export async function loadMediaPlaylist(
+  playlistUrl: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<HlsMediaPlaylist> {
+  return (await followToMediaPlaylist(playlistUrl, headers, signal)).playlist;
+}
+
+/** The master variant to download — same rule as the UI's quality picker. */
+function pickHlsVariant(master: HlsMasterPlaylist): MediaVariant | undefined {
+  return pickPreferredVariant(
+    {
+      variants: master.variants.map((v, i): MediaVariant => ({
+        id: `v${i}`,
+        label: "",
+        kind: v.audioGroupId ? ("video" as const) : ("muxed" as const),
+        url: v.url,
+        width: v.width,
+        height: v.height,
+        bandwidth: v.bandwidth,
+      })),
+    },
+    "highest",
+  );
 }
 
 /** AES-128 key bytes for one segment's EXT-X-KEY, fetched once per URI. */
@@ -292,6 +321,17 @@ async function keyFor(
   return bytes;
 }
 
+/**
+ * IV for one plan entry of an HLS playlist: the segment's media sequence
+ * number (RFC 8216 §5.2) = the plan index offset by EXT-X-MEDIA-SEQUENCE,
+ * minus the init segment which sits at plan index 0 but is not numbered.
+ * An explicit EXT-X-KEY IV wins over the sequence default.
+ */
+export function segmentIv(playlist: HlsMediaPlaylist, planIndex: number, key: HlsKey): Uint8Array {
+  const seq = playlist.mediaSequence + planIndex - (playlist.initSegment ? 1 : 0);
+  return key.iv ? hexToIv(key.iv) : sequenceIv(seq);
+}
+
 function hexToIv(hex: string): Uint8Array {
   const clean = hex.replace(/^0x/i, "");
   const iv = new Uint8Array(16);
@@ -308,7 +348,7 @@ function sequenceIv(sequence: number): Uint8Array {
   return iv;
 }
 
-async function aesCbcDecrypt(
+export async function aesCbcDecrypt(
   data: Uint8Array,
   keyBytes: Uint8Array,
   iv: Uint8Array,

@@ -53,7 +53,6 @@ export type DashSegmentSource =
       timeline?: { starts: number[]; durations: number[]; repeat: number[] };
       /** Per-segment duration in timescale units, when no timeline. */
       segmentDuration?: number;
-      presentationTimeOffset?: number;
       /**
        * Period duration in seconds (from mediaPresentationDuration /
        * Period@duration), used to derive the segment count when there is no
@@ -211,7 +210,6 @@ function buildSegmentSource(
       startNumber: template.startNumber,
       timeline,
       segmentDuration: template.segmentDuration,
-      presentationTimeOffset: template.presentationTimeOffset,
       periodDuration,
     };
   }
@@ -258,7 +256,6 @@ interface TemplateSpec {
   timescale: number;
   startNumber: number;
   segmentDuration?: number;
-  presentationTimeOffset?: number;
   sEntries: SegmentTimelineEntry[];
 }
 
@@ -295,7 +292,6 @@ function templateSpecOf(rep: XmlElement, as: XmlElement): TemplateSpec | null {
     timescale: num(attr("timescale")) ?? 1,
     startNumber: num(attr("startNumber")) ?? 1,
     segmentDuration: num(attr("duration")),
-    presentationTimeOffset: num(attr("presentationTimeOffset")),
     sEntries,
   };
 }

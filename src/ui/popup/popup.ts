@@ -330,8 +330,13 @@ function renderJobs(): void {
   const section = byId("jobs-section");
   const list = byId("jobs-list");
   clear(list);
-  const jobs = state?.jobs ?? [];
+  // In-progress first: the section is pinned and its list scrolls internally,
+  // so active rows must never sit below finished clutter. Sort is stable.
+  const finished = (j: DownloadJob) =>
+    j.status === "done" || j.status === "canceled" || j.status === "error";
+  const jobs = [...(state?.jobs ?? [])].sort((a, b) => Number(finished(a)) - Number(finished(b)));
   section.hidden = jobs.length === 0;
+  byId("clear-completed").hidden = !jobs.some((j) => j.status === "done");
   byId("clear-canceled").hidden = !jobs.some((j) => j.status === "canceled");
 
   for (const job of jobs) {
@@ -418,11 +423,11 @@ function wireSettings(): void {
     patch({ showDesktopNotifications: (ev.target as HTMLInputElement).checked }),
   );
 
-  byId("clear-canceled").addEventListener("click", () => {
-    void send({ type: "ui:clearJobs", payload: { status: "canceled" } })
-      .then(refresh)
-      .catch(reportUiError);
-  });
+  const clearJobs = (status: DownloadJob["status"]) => {
+    void send({ type: "ui:clearJobs", payload: { status } }).then(refresh).catch(reportUiError);
+  };
+  byId("clear-canceled").addEventListener("click", () => clearJobs("canceled"));
+  byId("clear-completed").addEventListener("click", () => clearJobs("done"));
 
   byId("history-clear").addEventListener("click", () => {
     void send({ type: "ui:clearHistory", payload: {} }).then(() => {

@@ -4,11 +4,12 @@
  * short-clip preview, at a fraction of the download cost.
  */
 
-import { parseM3u8, type HlsMediaPlaylist, type HlsSegment } from "../shared/m3u8.ts";
+import { type HlsSegment } from "../shared/m3u8.ts";
 import { expandSegments, parseMpd, type DashSegmentRef } from "../shared/mpd.ts";
 import type { PreviewRequest } from "../shared/messages.ts";
 import * as opfs from "../shared/opfs.ts";
 import { fetchAppend, fetchText, abortError, isAbort } from "./fetcher.ts";
+import { loadMediaPlaylist } from "./run.ts";
 import { withLibavIo } from "./remux.ts";
 
 /** How many segments to fetch — a few seconds of media. */
@@ -67,7 +68,7 @@ async function fetchHlsHead(
   writer: opfs.OpfsWriter,
   signal: AbortSignal,
 ): Promise<void> {
-  const playlist = await loadMediaPlaylist(req, signal);
+  const playlist = await loadMediaPlaylist(req.variantUrl, req.headers, signal);
   const plan: HlsSegment[] = [
     ...(playlist.initSegment ? [playlist.initSegment] : []),
     ...playlist.segments.slice(0, PREVIEW_SEGMENTS),
@@ -84,21 +85,6 @@ async function fetchHlsHead(
       byteRange: segment.byteRange,
     });
   }
-}
-
-async function loadMediaPlaylist(
-  req: PreviewRequest,
-  signal: AbortSignal,
-): Promise<HlsMediaPlaylist> {
-  const text = await fetchText(req.variantUrl, req.headers, signal);
-  const playlist = parseM3u8(text, req.variantUrl);
-  if (playlist.kind === "media") return playlist;
-  const variant = playlist.variants[0];
-  if (!variant) throw new Error("empty HLS master playlist");
-  const subText = await fetchText(variant.url, req.headers, signal);
-  const sub = parseM3u8(subText, variant.url);
-  if (sub.kind !== "media") throw new Error("unexpected nested HLS master playlist");
-  return sub;
 }
 
 async function fetchDashHead(
