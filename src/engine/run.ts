@@ -41,6 +41,7 @@ export async function runDownload(
   signal: AbortSignal,
   hooks: RunHooks,
   pagePipe?: ChunkPipe,
+  audioPagePipe?: ChunkPipe,
 ): Promise<OutputFile[]> {
   const rawName = `raw.${rawExtension(source)}`;
   // Separate-audio sources stream into a second raw file for later muxing.
@@ -53,7 +54,7 @@ export async function runDownload(
   try {
     switch (source.mediaKind) {
       case "progressive":
-        await fetchProgressive(source, writer, signal, hooks, pagePipe);
+        await fetchProgressive(source, writer, audioWriter, signal, hooks, pagePipe, audioPagePipe);
         break;
       case "hls":
         await fetchHls(source, writer, audioWriter, signal, hooks);
@@ -125,24 +126,56 @@ async function fetchSubtitles(
 
 // ── progressive ──────────────────────────────────────────────────────────
 
-async function fetchProgressive(
+export async function fetchProgressive(
   source: EngineSource,
   writer: opfs.OpfsWriter,
+  audioWriter: opfs.OpfsWriter | undefined,
   signal: AbortSignal,
   hooks: RunHooks,
   pagePipe?: ChunkPipe,
+  audioPagePipe?: ChunkPipe,
 ): Promise<void> {
+  // Split A/V (YouTube adaptive): the video pass gets ~80% of the bar and
+  // the (much smaller) audio pass the rest — same shared-bar scheme as the
+  // segment fetchers below, without pretending we know the byte ratio.
+  const hasAudio = Boolean(source.audioUrl) && audioWriter !== undefined;
+  const bytesAfterVideo = await appendProgressiveStream(source.variantUrl, writer, source, signal, spanHooks(hooks, 0, hasAudio ? 0.8 : 1), 0, pagePipe);
+  if (hasAudio && source.audioUrl && audioWriter) {
+    await appendProgressiveStream(source.audioUrl, audioWriter, source, signal, spanHooks(hooks, 0.8, 1), bytesAfterVideo, audioPagePipe);
+  }
+}
+
+/**
+ * Append one progressive stream (video or separate audio) to `writer`.
+ * `bytesBefore` is the job's running byte count and is returned updated.
+ * Falls back from the page transport to a plain fetch while nothing was
+ * written (frame gone, CORS, HTTP error).
+ */
+async function appendProgressiveStream(
+  url: string,
+  writer: opfs.OpfsWriter,
+  source: EngineSource,
+  signal: AbortSignal,
+  hooks: RunHooks,
+  bytesBefore: number,
+  pagePipe?: ChunkPipe,
+): Promise<number> {
   const opts = {
     headers: source.headers,
     signal,
-    bytesBefore: 0,
+    bytesBefore,
+    // Per-pass fraction (remapped by spanHooks into the job's slice); the
+    // byte counters stay cumulative across passes, like the HLS path.
     onProgress: ({ bytesDone, bytesTotal }: { bytesDone: number; bytesTotal?: number }) =>
-      hooks.onProgress(fraction(bytesDone, bytesTotal), bytesDone, bytesTotal),
+      hooks.onProgress(
+        fraction(bytesDone - bytesBefore, bytesTotal === undefined ? undefined : bytesTotal - bytesBefore),
+        bytesDone,
+        bytesTotal,
+      ),
   };
   if (pagePipe) {
     try {
-      await appendPageStream(writer, opts, pagePipe);
-      return;
+      return await appendPageStream(writer, opts, pagePipe);
     } catch (err) {
       if (isAbort(err)) throw err;
       // shortcut: fallback only while nothing was written — a mid-stream
@@ -151,7 +184,7 @@ async function fetchProgressive(
       console.warn("[engine] page fetch unavailable, using own fetch:", err.message);
     }
   }
-  await fetchAppend(source.variantUrl, writer, opts);
+  return await fetchAppend(url, writer, opts);
 }
 
 // ── HLS ──────────────────────────────────────────────────────────────────

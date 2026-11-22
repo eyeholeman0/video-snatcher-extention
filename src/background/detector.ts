@@ -22,7 +22,8 @@ import type {
   MediaVariant,
   SubtitleTrack,
 } from "../shared/types.ts";
-import { hashString } from "../shared/util.ts";
+import { hashString, withTimeout } from "../shared/util.ts";
+import { isGooglevideoMedia } from "../shared/youtube.ts";
 import { installReplayRules, splitHeaders } from "./headers.ts";
 import { logDetection } from "./log.ts";
 import { grabPageMetadata } from "./metadata.ts";
@@ -60,6 +61,22 @@ export function clearRecentForTab(tabId: number): void {
 }
 
 export async function detectMedia(candidate: DetectionCandidate): Promise<void> {
+  // YouTube streams: when the extractor owns this frame's video, the
+  // sniffed googlevideo pieces are that same video's raw streams — listing
+  // them beside the extracted record is noise. Without an extractor record
+  // the sniffed fragments stay as the fallback (extraction failed). The
+  // check is per-frame so a page hosting several YouTube embeds keeps each
+  // frame's fallback until that frame extracts.
+  if (isGooglevideoMedia(candidate.url)) {
+    const owned = (await registry.forTab(candidate.tabId)).some(
+      (r) => r.extractor === "youtube" && r.frameId === candidate.frameId,
+    );
+    if (owned) {
+      logDetection("detect:skipped-youtube-stream", { url: candidate.url });
+      return;
+    }
+  }
+
   const canonical = canonicalUrl(candidate.url);
   const id = `media_${hashString(canonical)}`;
 
@@ -565,21 +582,6 @@ function canonicalUrl(url: string): string {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`page fetch timed out after ${ms}ms`)), ms);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      },
-    );
-  });
-}
 
 async function pageUrlForTab(tabId: number): Promise<string> {
   try {

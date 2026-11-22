@@ -54,6 +54,23 @@ export function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Reject with a timeout error when `promise` settles too late. */
+export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Live download stats: "12.3 MB / ~45.6 MB · 2.5 MB/s · ~2m 13s left".
  * Totals are estimated from the progress fraction when the source never
@@ -88,4 +105,13 @@ export function jobStats(job: DownloadJob): string[] {
 export function contentRangeTotal(header: string | null | undefined): number | undefined {
   const total = Number(header?.match(/\/(\d+)\s*$/)?.[1] ?? NaN);
   return Number.isFinite(total) && total > 0 ? total : undefined;
+}
+
+/**
+ * Chunk-pipe key for a job's separate-audio page stream (split A/V). The
+ * page transport streams one URL per key, so the audio pass rides the same
+ * protocol under `jobId + "#audio"` — the worker registers a second pipe.
+ */
+export function audioStreamKey(jobId: string): string {
+  return `${jobId}#audio`;
 }

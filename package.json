@@ -1,6 +1,6 @@
 {
   "name": "video-snatcher",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Personal-use video downloader extension (HLS / DASH / progressive)",

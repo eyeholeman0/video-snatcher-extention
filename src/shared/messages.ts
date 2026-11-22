@@ -87,9 +87,18 @@ export type SwToCs =
     }
   | { type: "page:abort"; payload: { jobId: string } }
   | {
-      /** Small page-identity GET whose body comes back as text (manifests). */
+      /**
+       * Small page-identity fetch whose body comes back as text (manifests,
+       * InnerTube API calls). POST sends `body` — used by the YouTube
+       * extractor so the call carries the page's cookies and referer.
+       */
       type: "page:fetchText";
-      payload: { url: string; headers: Record<string, string> };
+      payload: {
+        url: string;
+        headers: Record<string, string>;
+        method?: "GET" | "POST";
+        body?: string;
+      };
     };
 
 /** Reply to SwToCs page:fetchText. Explicit ok: a swallowed message is not a reply. */

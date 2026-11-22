@@ -11,6 +11,7 @@ import type {
   SwToOffscreen,
 } from "../shared/messages.ts";
 import * as opfs from "../shared/opfs.ts";
+import { audioStreamKey } from "../shared/util.ts";
 import { ChunkPipe, isAbort } from "./fetcher.ts";
 import { previewJobId, runPreview } from "./preview.ts";
 import { runDownload } from "./run.ts";
@@ -32,9 +33,13 @@ self.addEventListener("message", (event: MessageEvent<OffscreenToWorker>) => {
       controllers.set(job.id, controller);
       // The pipe must exist before the first chunk arrives; messages are
       // FIFO, and the SW sends page:fetch only after this run message.
+      // Split A/V over the page transport rides a second pipe, keyed with
+      // audioStreamKey — the content script echoes whatever key it was given.
       const pipe = source.viaPage ? new ChunkPipe() : undefined;
+      const audioPipe = source.viaPage && source.audioUrl ? new ChunkPipe() : undefined;
       if (pipe) pagePipes.set(job.id, pipe);
-      void run(job.id, source, controller.signal, pipe);
+      if (audioPipe) pagePipes.set(audioStreamKey(job.id), audioPipe);
+      void run(job.id, source, controller.signal, pipe, audioPipe);
       break;
     }
     case "engine:chunkMeta":
@@ -106,6 +111,7 @@ async function run(
   source: Parameters<typeof runDownload>[1],
   signal: AbortSignal,
   pagePipe?: ChunkPipe,
+  audioPagePipe?: ChunkPipe,
 ): Promise<void> {
   let lastReport = 0;
   /** Bytes/time of the previous report tick, for speed computation. */
@@ -143,7 +149,7 @@ async function run(
         };
         post({ type: "engine:progress", payload: { jobId, progress } });
       },
-    }, pagePipe);
+    }, pagePipe, audioPagePipe);
     // blob URLs can only be created outside service workers, so the worker
     // creates them and the SW hands them to chrome.downloads.
     const outputs = [];
@@ -173,6 +179,7 @@ async function run(
   } finally {
     controllers.delete(jobId);
     pagePipes.delete(jobId);
+    pagePipes.delete(audioStreamKey(jobId));
   }
 }
 

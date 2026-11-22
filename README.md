@@ -20,6 +20,10 @@ browser.
   encrypted segments, separate audio renditions.
 - **DASH support** — SegmentTemplate (+ SegmentTimeline), SegmentList,
   single-file representations, separate A/V rendition merging.
+- **YouTube** — active extraction in the spirit of yt-dlp: the tab's own
+  page asks InnerTube for the full format list (browser identity, so
+  cookies and bot-checks behave like playback), one record per video with
+  every quality, merged video+audio output, and subtitles.
 - **Conversion engine (optional)** — remux TS/fMP4 to MP4 or MKV without
   re-encoding, extract audio to MP3, mux WebVTT subtitles into the container.
   Powered by a custom [libav.js](https://github.com/Yahweasel/libav.js)
@@ -38,8 +42,6 @@ browser.
 ## Explicitly out of scope
 
 - **DRM (Widevine) streams** — detected and refused, never bypassed.
-- YouTube's signature-deobfuscation extractor (the generic detector may still
-  catch some direct media there).
 - Live/rolling streams (VOD playlists are the target; live capture is not
   implemented).
 - Telemetry, licensing, remote config: none, by design.

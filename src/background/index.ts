@@ -17,6 +17,7 @@ import { activeDownloadMediaIds, broadcastState, startRouter } from "./router.ts
 import { registry } from "./registry.ts";
 import { settings } from "./settings.ts";
 import { startSniffer } from "./sniffer.ts";
+import { startYoutubeExtractor } from "./youtube.ts";
 
 // Belt and braces: a stray unhandled rejection must never surface as an
 // "extension error" in chrome://extensions — log and move on instead.
@@ -26,6 +27,7 @@ self.addEventListener("unhandledrejection", (ev) => {
 });
 
 startSniffer();
+startYoutubeExtractor();
 startRouter();
 
 // Badge: number of media detected on the active tab. State is broadcast

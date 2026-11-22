@@ -10,10 +10,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   aesCbcDecrypt,
+  fetchProgressive,
   followToMediaPlaylist,
   loadMediaPlaylist,
   segmentIv,
 } from "../../src/engine/run.ts";
+import { ChunkPipe } from "../../src/engine/fetcher.ts";
+import type { EngineSource } from "../../src/shared/messages.ts";
+import type { OpfsWriter } from "../../src/shared/opfs.ts";
 import type { HlsKey, HlsMediaPlaylist } from "../../src/shared/m3u8.ts";
 
 function mediaPlaylist(overrides: Partial<HlsMediaPlaylist> = {}): HlsMediaPlaylist {
@@ -132,4 +136,110 @@ test("loadMediaPlaylist rejects nested masters", async () => {
     loadMediaPlaylist("https://x/master.m3u8", {}, new AbortController().signal),
     /nested HLS master/,
   );
+});
+
+// ── progressive split A/V (YouTube adaptive) ─────────────────────────────
+
+interface FakeWriter extends OpfsWriter {
+  chunks: Uint8Array[];
+  text(): string;
+}
+
+function fakeWriter(): FakeWriter {
+  const chunks: Uint8Array[] = [];
+  return {
+    path: "job/raw.bin",
+    chunks,
+    text: () => Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8"),
+    async write(chunk: Uint8Array) {
+      chunks.push(chunk);
+    },
+    async close() {},
+    async abort() {},
+  };
+}
+
+const SPLIT_SOURCE: EngineSource = {
+  mediaKind: "progressive",
+  masterUrl: "https://rr/videoplayback?itag=137",
+  variantUrl: "https://rr/videoplayback?itag=137",
+  audioUrl: "https://rr/videoplayback?itag=140",
+  subtitleUrls: [],
+  headers: {},
+  basename: "video",
+  container: "auto",
+  audioOnly: false,
+};
+
+function filledPipe(total: number, bytes: Uint8Array): ChunkPipe {
+  const pipe = new ChunkPipe();
+  pipe.meta(total);
+  pipe.push(bytes);
+  pipe.end();
+  return pipe;
+}
+
+test("split progressive lands video and audio in their own files via page pipes", async () => {
+  const video = fakeWriter();
+  const audio = fakeWriter();
+  const seen: { fraction: number; bytesDone?: number; bytesTotal?: number }[] = [];
+  await fetchProgressive(
+    SPLIT_SOURCE,
+    video,
+    audio,
+    new AbortController().signal,
+    { onProgress: (fraction, bytesDone, bytesTotal) => void seen.push({ fraction, bytesDone, bytesTotal }) },
+    filledPipe(4, new Uint8Array([1, 2, 3, 4])),
+    filledPipe(2, new Uint8Array([5, 6])),
+  );
+  assert.equal(video.text(), "\x01\x02\x03\x04");
+  assert.equal(audio.text(), "\x05\x06");
+  // Video ticks live in the first 80% of the bar, audio in the rest.
+  assert.ok(seen.length >= 2, "both passes reported progress");
+  assert.ok(seen.slice(0, -1).every((s) => s.fraction <= 0.8), `video pass left its slice: ${JSON.stringify(seen)}`);
+  assert.ok(seen.at(-1)!.fraction > 0.8, `audio pass never entered its slice: ${JSON.stringify(seen)}`);
+  // Byte counters are cumulative across passes and totals are job-wide.
+  const last = seen.at(-1)!;
+  assert.equal(last.bytesDone, 6);
+  assert.equal(last.bytesTotal, 6);
+});
+
+test("split progressive survives a dead audio page pipe by falling back to its own fetch", async () => {
+  const video = fakeWriter();
+  const audio = fakeWriter();
+  const dead = new ChunkPipe();
+  dead.fail("frame gone");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(new Uint8Array([5, 6]), { status: 200 })) as typeof fetch;
+  try {
+    await fetchProgressive(
+      SPLIT_SOURCE,
+      video,
+      audio,
+      new AbortController().signal,
+      { onProgress: () => undefined },
+      filledPipe(4, new Uint8Array([1, 2, 3, 4])),
+      dead,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(video.text(), "\x01\x02\x03\x04");
+  assert.equal(audio.text(), "\x05\x06");
+});
+
+test("split progressive with no audio variant touches only the video file", async () => {
+  const video = fakeWriter();
+  const audio = fakeWriter();
+  await fetchProgressive(
+    { ...SPLIT_SOURCE, audioUrl: undefined },
+    video,
+    audio,
+    new AbortController().signal,
+    { onProgress: () => undefined },
+    filledPipe(4, new Uint8Array([1, 2, 3, 4])),
+  );
+  assert.equal(video.text(), "\x01\x02\x03\x04");
+  assert.equal(audio.chunks.length, 0);
 });

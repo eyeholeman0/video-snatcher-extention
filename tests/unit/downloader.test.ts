@@ -10,10 +10,15 @@ import assert from "node:assert/strict";
 // The DownloadManager constructor registers a downloads listener at import.
 (globalThis as Record<string, unknown>).chrome = {
   downloads: { onChanged: { addListener: () => undefined } },
+  storage: {
+    local: { get: async () => ({}), set: async () => undefined },
+    session: { get: async () => ({}), set: async () => undefined },
+  },
 };
 
-const { extraReplayUrls } = await import("../../src/background/downloader.ts");
+const { extraReplayUrls, buildEngineSource } = await import("../../src/background/downloader.ts");
 type EngineSource = import("../../src/shared/messages.ts").EngineSource;
+type MediaRecord = import("../../src/shared/types.ts").MediaRecord;
 
 const BASE: Omit<EngineSource, "mediaKind" | "variantUrl"> = {
   masterUrl: "https://api.x/master.m3u8",
@@ -76,4 +81,43 @@ test("an unfetchable manifest leaves the rules at manifest scope", async () => {
     {},
   );
   assert.deepEqual(urls, []);
+});
+
+function ytRecord(): MediaRecord {
+  return {
+    id: "media_yt_x",
+    kind: "progressive",
+    masterUrl: "https://www.youtube.com/watch?v=x",
+    tabId: 1,
+    pageUrl: "https://www.youtube.com/watch?v=x",
+    title: "Me at the zoo",
+    variants: [
+      { id: "v0", label: "1080p", kind: "video", url: "https://rr/videoplayback?itag=137", height: 1080, container: "mp4" },
+      { id: "v1", label: "360p (single file)", kind: "muxed", url: "https://rr/videoplayback?itag=18", height: 360, container: "mp4" },
+      { id: "v2", label: "130 kbps", kind: "audio", url: "https://rr/videoplayback?itag=140", bandwidth: 130000, container: "m4a" },
+    ],
+    subtitles: [],
+    hasDrm: false,
+    detectedAt: 0,
+  };
+}
+
+test("a video-only variant pairs with the best separate audio", async () => {
+  const source = await buildEngineSource(ytRecord(), "v0", {});
+  assert.equal(source.audioUrl, "https://rr/videoplayback?itag=140");
+  assert.equal(source.variantUrl, "https://rr/videoplayback?itag=137");
+});
+
+test("a muxed variant downloads alone — no phantom audio merge", async () => {
+  const source = await buildEngineSource(ytRecord(), "v1", {});
+  assert.equal(source.audioUrl, undefined);
+});
+
+test("auto container stays auto for mp4 sources and goes mkv for webm", async () => {
+  const mp4 = await buildEngineSource(ytRecord(), "v0", {});
+  assert.equal(mp4.container, "auto");
+  const webm = structuredClone(ytRecord());
+  webm.variants[0]!.container = "webm";
+  const mkv = await buildEngineSource(webm, "v0", {});
+  assert.equal(mkv.container, "mkv");
 });

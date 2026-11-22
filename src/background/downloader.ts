@@ -21,7 +21,7 @@ import type {
   SwToOffscreen,
 } from "../shared/messages.ts";
 import { deriveBasename, sanitizeFilename } from "../shared/filename.ts";
-import { hashString } from "../shared/util.ts";
+import { audioStreamKey, hashString } from "../shared/util.ts";
 import { expandSegments, parseMpd } from "../shared/mpd.ts";
 import * as opfs from "../shared/opfs.ts";
 import { fetchText } from "../engine/fetcher.ts";
@@ -304,6 +304,7 @@ export class DownloadManager {
         if (!job) return;
         // The body stream is finished (or never ran) — drop the routing entry.
         this.#pageFetches.delete(job.id);
+        this.#pageFetches.delete(audioStreamKey(job.id));
         if (job.status === "canceled") {
           await this.#releaseRules(job.id);
           await this.#cleanupEngine(job.id);
@@ -420,9 +421,10 @@ export class DownloadManager {
   }
 
   /**
-   * Kick off the hosting frame's fetch. Must run AFTER engine:run (messages
-   * to the worker are FIFO — the chunk pipe exists before the first chunk).
-   * A failure to start fails the pipe so the engine falls back immediately.
+   * Kick off the hosting frame's fetches. Must run AFTER engine:run (messages
+   * to the worker are FIFO — the chunk pipes exist before the first chunk).
+   * Split A/V streams the audio under a second key. A failure to start fails
+   * that stream's pipe so the engine falls back immediately.
    */
   async #startPageFetch(
     job: DownloadJob,
@@ -430,41 +432,47 @@ export class DownloadManager {
     frameId: number,
     source: EngineSource,
   ): Promise<void> {
-    this.#pageFetches.set(job.id, { tabId, frameId });
-    try {
-      // The reply is the handler's explicit ack — a silent listener (e.g. an
-      // extension page that swallowed the message) must count as "no handler"
-      // or the chunk pipe starves until its stall watchdog.
-      const reply = (await chrome.tabs.sendMessage(
-        tabId,
-        {
-          type: "page:fetch",
-          payload: { jobId: job.id, url: source.variantUrl, headers: source.headers },
-        } satisfies SwToCs,
-        { frameId },
-      )) as { ok?: boolean } | undefined;
-      if (reply?.ok !== true) throw new Error("no page-fetch handler in the frame");
-    } catch (err) {
-      this.#pageFetches.delete(job.id);
-      await sendToOffscreen({
-        type: "engine:chunkError",
-        payload: { jobId: job.id, message: `page fetch could not start: ${String(err)}` },
-      }).catch(() => undefined);
+    const streams: { key: string; url: string }[] = [{ key: job.id, url: source.variantUrl }];
+    if (source.audioUrl) streams.push({ key: audioStreamKey(job.id), url: source.audioUrl });
+    for (const stream of streams) {
+      this.#pageFetches.set(stream.key, { tabId, frameId });
+      try {
+        // The reply is the handler's explicit ack — a silent listener (e.g. an
+        // extension page that swallowed the message) must count as "no handler"
+        // or the chunk pipe starves until its stall watchdog.
+        const reply = (await chrome.tabs.sendMessage(
+          tabId,
+          {
+            type: "page:fetch",
+            payload: { jobId: stream.key, url: stream.url, headers: source.headers },
+          } satisfies SwToCs,
+          { frameId },
+        )) as { ok?: boolean } | undefined;
+        if (reply?.ok !== true) throw new Error("no page-fetch handler in the frame");
+      } catch (err) {
+        this.#pageFetches.delete(stream.key);
+        await sendToOffscreen({
+          type: "engine:chunkError",
+          payload: { jobId: stream.key, message: `page fetch could not start: ${String(err)}` },
+        }).catch(() => undefined);
+      }
     }
   }
 
-  /** Stop a job's in-flight page fetch (frame pumps until told otherwise). */
+  /** Stop a job's in-flight page fetches (frame pumps until told otherwise). */
   async #stopPageFetch(jobId: string): Promise<void> {
-    const target = this.#pageFetches.get(jobId);
-    if (!target) return;
-    this.#pageFetches.delete(jobId);
-    await chrome.tabs
-      .sendMessage(
-        target.tabId,
-        { type: "page:abort", payload: { jobId } } satisfies SwToCs,
-        { frameId: target.frameId },
-      )
-      .catch(() => undefined); // frame already gone
+    for (const key of [jobId, audioStreamKey(jobId)]) {
+      const target = this.#pageFetches.get(key);
+      if (!target) continue;
+      this.#pageFetches.delete(key);
+      await chrome.tabs
+        .sendMessage(
+          target.tabId,
+          { type: "page:abort", payload: { jobId: key } } satisfies SwToCs,
+          { frameId: target.frameId },
+        )
+        .catch(() => undefined); // frame already gone
+    }
   }
 
   async #releaseRules(jobId: string): Promise<void> {
@@ -708,7 +716,14 @@ export async function buildEngineSource(
   const separate = audioOnly ? undefined : audio;
   const basename =
     options.basename?.trim() || deriveBasename(s.filenameTemplate, media) || "video";
-  const container = options.container ?? s.preferredContainer;
+  const preferred = options.container ?? s.preferredContainer;
+  // auto + a webm source → mkv: stream-copying vp9/opus into mp4 is a
+  // muxer trap, matroska takes anything.
+  const container =
+    preferred === "auto" &&
+    (primary.container === "webm" || separate?.container === "webm")
+      ? "mkv"
+      : preferred;
 
   return {
     mediaKind: media.kind,
@@ -749,7 +764,9 @@ function pickAudio(media: MediaRecord, variant: MediaVariant): MediaVariant | un
     }
     return undefined;
   }
-  if (media.kind === "dash") {
+  // DASH reps and extracted (YouTube) formats: a video-only rendition pairs
+  // with the best separate audio variant.
+  if (media.kind === "dash" || variant.kind === "video") {
     const audios = media.variants.filter((v) => v.kind === "audio");
     return audios.sort((a, b) => (b.bandwidth ?? 0) - (a.bandwidth ?? 0))[0];
   }

@@ -190,7 +190,9 @@ export async function appendPageStream(
       written += chunk.byteLength;
       opts.onProgress?.({
         bytesDone: opts.bytesBefore + written,
-        bytesTotal: pipe.total ?? opts.bytesTotal,
+        // Cumulative like fetchOnce: a second stream over the same job must
+        // not report its own small total as the job's total.
+        bytesTotal: pipe.total === undefined ? opts.bytesTotal : opts.bytesBefore + pipe.total,
       });
     }
     if (written === 0) throw new PageFetchUnavailable("empty page stream");

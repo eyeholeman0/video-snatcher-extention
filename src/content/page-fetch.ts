@@ -47,12 +47,17 @@ chrome.runtime.onMessage.addListener((message: SwToCs, _sender, sendResponse) =>
       fetches.get(message.payload.jobId)?.abort();
       return;
     case "page:fetchText": {
-      const { url, headers } = message.payload;
+      const { url, headers, method, body } = message.payload;
       // Async reply: the body comes back on this same channel, fetched with
       // the page's own identity (anti-leech hosts block extension fetches).
       void (async () => {
         try {
-          const response = await fetch(url, { headers, credentials: "include" });
+          const response = await fetch(url, {
+            method: method ?? "GET",
+            body,
+            headers,
+            credentials: "include",
+          });
           if (!response.ok && response.status !== 206) {
             sendResponse({ ok: false, error: `HTTP ${response.status}` } satisfies FetchTextReply);
             return;
