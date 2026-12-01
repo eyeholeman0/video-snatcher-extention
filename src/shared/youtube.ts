@@ -35,7 +35,7 @@ export function videoIdFromUrl(url: string): string | null {
     return null;
   }
   const host = parsed.hostname.replace(/^(www|m|music)\./, "");
-  if (host === "youtu.be") return asVideoId(parsed.pathname.slice(1));
+  if (host === "youtu.be") return asVideoId(parsed.pathname.split("/")[1] ?? "");
   if (host !== "youtube.com" && host !== "youtube-nocookie.com") return null;
   if (parsed.pathname === "/watch") return asVideoId(parsed.searchParams.get("v") ?? "");
   const match = /^\/(shorts|live|embed)\/([A-Za-z0-9_-]+)/.exec(parsed.pathname);
@@ -52,7 +52,10 @@ function asVideoId(value: string): string | null {
  */
 export function playerEndpoint(pageUrl: string): string {
   try {
-    return new URL("/youtubei/v1/player?prettyPrint=false", pageUrl).href;
+    const url = new URL("/youtubei/v1/player?prettyPrint=false", pageUrl);
+    // youtu.be short links serve no InnerTube API (400) — ask the main site.
+    if (url.hostname === "youtu.be") url.hostname = "www.youtube.com";
+    return url.href;
   } catch {
     return "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
   }
@@ -103,15 +106,29 @@ interface YtRawPlayer {
   videoDetails?: {
     title?: string;
     lengthSeconds?: string;
-    isLiveContent?: boolean;
+    /** Currently live (archived live replays keep only isLiveContent). */
+    isLive?: boolean;
     thumbnail?: { thumbnails?: { url?: string }[] };
   };
-  streamingData?: { formats?: YtRawFormat[]; adaptiveFormats?: YtRawFormat[] };
+  streamingData?: {
+    /** Live-only: served for streams that play from a moving window. */
+    hlsManifestUrl?: string;
+    formats?: YtRawFormat[];
+    adaptiveFormats?: YtRawFormat[];
+  };
   captions?: {
     playerCaptionsTracklistRenderer?: {
-      captionTracks?: { baseUrl?: string; languageCode?: string; name?: { simpleText?: string } }[];
+      captionTracks?: YtCaptionTrack[];
     };
   };
+}
+
+interface YtCaptionTrack {
+  baseUrl?: string;
+  languageCode?: string;
+  /** "asr" marks auto-generated speech-recognition tracks. */
+  kind?: string;
+  name?: { simpleText?: string };
 }
 
 /**
@@ -126,7 +143,11 @@ export function parsePlayerResponse(raw: unknown, videoId: string): YtExtract {
     const reason = player.playabilityStatus?.reason;
     throw new Error(`not playable (${status}${reason ? `: ${reason}` : ""})`);
   }
-  if (player.videoDetails?.isLiveContent) throw new Error("live streams are not supported");
+  // Refuse only streams that are actually live: archived live replays
+  // (isLiveContent, not isLive) are ordinary VODs and download fine.
+  if (player.videoDetails?.isLive || player.streamingData?.hlsManifestUrl) {
+    throw new Error("live streams are not supported");
+  }
   const streaming = player.streamingData;
   if (!streaming) throw new Error("no streaming data in player response");
 
@@ -150,10 +171,13 @@ export function parsePlayerResponse(raw: unknown, videoId: string): YtExtract {
 
   // One row per (kind, label): the same quality ships in several codecs and
   // the picker wants one entry per quality. Keep the most compatible
-  // container (mp4 family), then the fattest encode.
+  // container (mp4 family), then the fattest encode. Audio rows are keyed
+  // by container instead — their kbps label is unique per itag, and one
+  // aac + one opus row cover every listening need (the low-tier itags are
+  // the same content at lower bitrate).
   const best = new Map<string, YtExtract["variants"][number]>();
   for (const variant of collected) {
-    const key = `${variant.kind}|${variant.label}`;
+    const key = variant.kind === "audio" ? `audio|${variant.container ?? ""}` : `${variant.kind}|${variant.label}`;
     const prev = best.get(key);
     if (!prev || betterVariant(variant, prev)) best.set(key, variant);
   }
@@ -223,25 +247,34 @@ function containerFromMime(mime: string): string | undefined {
 
 function subtitlesFromCaptions(player: YtRawPlayer): SubtitleTrack[] {
   const tracks = player.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
-  return tracks.flatMap((track, i) => {
-    if (!track.baseUrl) return [];
+  // One row per language: a manual track supersedes the auto-generated (asr)
+  // duplicate of its language — per-language sidecar filenames would collide
+  // and the picker would show two identical-looking rows.
+  const best = new Map<string, { track: YtCaptionTrack; index: number }>();
+  for (const [index, track] of tracks.entries()) {
+    if (!track.baseUrl) continue;
+    const key = track.languageCode ?? track.name?.simpleText ?? `track ${index + 1}`;
+    const prev = best.get(key);
+    if (!prev || (prev.track.kind === "asr" && track.kind !== "asr")) best.set(key, { track, index });
+  }
+  const subs: SubtitleTrack[] = [];
+  for (const [key, { track, index }] of best) {
     // timedtext serves WebVTT when asked for it. A malformed caption URL
     // must not take the whole extraction down — skip the track instead.
     let url: URL;
     try {
-      url = new URL(track.baseUrl);
+      url = new URL(track.baseUrl as string);
     } catch {
-      return [];
+      continue;
     }
     url.searchParams.set("fmt", "vtt");
-    return [
-      {
-        id: `sub_${track.languageCode ?? i}_${i}`,
-        label: track.name?.simpleText ?? track.languageCode ?? `track ${i + 1}`,
-        language: track.languageCode,
-        url: url.toString(),
-        format: "vtt" as const,
-      },
-    ];
-  });
+    subs.push({
+      id: `sub_${track.languageCode ?? index}_${index}`,
+      label: `${track.name?.simpleText ?? key}${track.kind === "asr" ? " (auto)" : ""}`,
+      language: track.languageCode,
+      url: url.toString(),
+      format: "vtt",
+    });
+  }
+  return subs;
 }

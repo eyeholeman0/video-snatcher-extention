@@ -44,13 +44,20 @@ const requested = new Map<string, string>();
 export function startYoutubeExtractor(): void {
   const trigger = (details: { tabId: number; frameId: number; url: string }): void => {
     if (details.tabId < 0) return;
-    void maybeExtract(details.tabId, details.frameId, details.url).catch((err) =>
-      logDetection(
-        "yt:extract-failed",
-        { url: details.url, error: err instanceof Error ? err.message : String(err) },
-        "warn",
-      ),
-    );
+    // webNavigation.onCompleted fires before content_scripts at document_idle,
+    // so give the page time to inject the content script before extraction fires.
+    void (async () => {
+      await delay(100); // minimal delay for most cases
+      try {
+        await maybeExtract(details.tabId, details.frameId, details.url);
+      } catch (err) {
+        logDetection(
+          "yt:extract-failed",
+          { url: details.url, error: err instanceof Error ? err.message : String(err) },
+          "warn",
+        );
+      }
+    })();
   };
   chrome.webNavigation.onCompleted.addListener(trigger);
   chrome.webNavigation.onHistoryStateUpdated.addListener(trigger);
@@ -58,16 +65,25 @@ export function startYoutubeExtractor(): void {
 
 async function maybeExtract(tabId: number, frameId: number, frameUrl: string): Promise<void> {
   const videoId = videoIdFromUrl(frameUrl);
-  if (!videoId) return;
+  if (!videoId) {
+    logDetection("yt:no-videoid", { url: frameUrl });
+    return;
+  }
 
   const recentKey = `${tabId}|${videoId}`;
   const last = recent.get(recentKey);
-  if (last && Date.now() - last < RECENT_TTL_MS) return;
+  if (last && Date.now() - last < RECENT_TTL_MS) {
+    logDetection("yt:deduped", { videoId, recentMs: Date.now() - last });
+    return;
+  }
   recent.set(recentKey, Date.now());
 
   try {
     const registered = await extractVideo(tabId, frameId, frameUrl, videoId);
-    if (!registered) recent.delete(recentKey); // dropped (superseded) — allow a later trigger
+    if (!registered) {
+      recent.delete(recentKey); // dropped (superseded) — allow a later trigger
+      logDetection("yt:extract-dropped", { videoId, reason: "superseded or navigated" });
+    }
   } catch (err) {
     // Any failure (content script gone, HTTP error, unplayable) clears the
     // mark so the next trigger retries; the generic detector's googlevideo
@@ -158,15 +174,31 @@ async function requestPlayer(
     try {
       // The reply is the handler's explicit ack — a silent listener resolves
       // undefined and must not count as an answer.
+      logDetection("yt:sending-fetchText", {
+        tabId,
+        frameId,
+        url,
+        attempt,
+        endpoint: url.slice(0, 80),
+      });
       const reply = (await withTimeout(
         chrome.tabs.sendMessage(tabId, message, { frameId }),
         EXTRACT_TIMEOUT_MS,
       )) as FetchTextReply | undefined;
-      if (reply?.ok !== undefined) return reply;
+      if (reply?.ok !== undefined) {
+        logDetection("yt:fetchText-reply", {
+          ok: reply.ok,
+          errorIfAny: !reply.ok && "error" in reply ? reply.error : undefined,
+        });
+        return reply;
+      }
+      logDetection("yt:fetchText-no-reply", { attempt, reply: reply ? "undefined-ok" : "undefined" });
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
+      logDetection("yt:fetchText-error", { attempt, error }, "warn");
     }
     if (attempt === 0) await delay(RETRY_DELAY_MS);
   }
+  logDetection("yt:fetchText-exhausted", { error }, "warn");
   return { ok: false, error };
 }

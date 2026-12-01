@@ -108,6 +108,23 @@ test("a video-only variant pairs with the best separate audio", async () => {
   assert.equal(source.variantUrl, "https://rr/videoplayback?itag=137");
 });
 
+test("audio pairing prefers the video's container family over the fattest encode", async () => {
+  // YouTube ships opus (webm, fattest) and aac (m4a) audio; pairing an mp4
+  // video with opus would force a needless mkv remux.
+  const rec = ytRecord();
+  rec.variants.push({
+    id: "v3",
+    label: "160 kbps",
+    kind: "audio",
+    url: "https://rr/videoplayback?itag=251",
+    bandwidth: 160000,
+    container: "webm",
+  });
+  const source = await buildEngineSource(rec, "v0", {});
+  assert.equal(source.audioUrl, "https://rr/videoplayback?itag=140");
+  assert.equal(source.container, "auto");
+});
+
 test("a muxed variant downloads alone — no phantom audio merge", async () => {
   const source = await buildEngineSource(ytRecord(), "v1", {});
   assert.equal(source.audioUrl, undefined);

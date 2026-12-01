@@ -24,6 +24,7 @@ test("videoIdFromUrl recognizes the URL shapes a YouTube tab takes", () => {
   assert.equal(videoIdFromUrl("https://www.youtube.com/embed/dQw4w9WgXcQ"), "dQw4w9WgXcQ");
   assert.equal(videoIdFromUrl("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"), "dQw4w9WgXcQ");
   assert.equal(videoIdFromUrl("https://youtu.be/dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+  assert.equal(videoIdFromUrl("https://youtu.be/dQw4w9WgXcQ/"), "dQw4w9WgXcQ");
 });
 
 test("videoIdFromUrl rejects non-video and non-YouTube URLs", () => {
@@ -44,6 +45,11 @@ test("player requests target the page's own InnerTube endpoint", () => {
   assert.equal(
     playerEndpoint("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"),
     "https://www.youtube-nocookie.com/youtubei/v1/player?prettyPrint=false",
+  );
+  // youtu.be serves no InnerTube API — the request belongs on the main site.
+  assert.equal(
+    playerEndpoint("https://youtu.be/dQw4w9WgXcQ"),
+    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
   );
 
   const request = buildPlayerRequest("dQw4w9WgXcQ");
@@ -124,6 +130,31 @@ function playerResponse(overrides: Record<string, unknown> = {}): unknown {
           bitrate: 160000,
           url: "https://rr.googlevideo.com/videoplayback?itag=251",
         },
+        // Low-tier twins of the same content (the real response ships these).
+        {
+          itag: 139,
+          mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+          bitrate: 50000,
+          url: "https://rr.googlevideo.com/videoplayback?itag=139",
+        },
+        {
+          itag: 249,
+          mimeType: 'audio/webm; codecs="opus"',
+          bitrate: 49000,
+          url: "https://rr.googlevideo.com/videoplayback?itag=249",
+        },
+        {
+          itag: 599,
+          mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+          bitrate: 32000,
+          url: "https://rr.googlevideo.com/videoplayback?itag=599",
+        },
+        {
+          itag: 600,
+          mimeType: 'audio/webm; codecs="opus"',
+          bitrate: 34000,
+          url: "https://rr.googlevideo.com/videoplayback?itag=600",
+        },
         {
           itag: 999,
           mimeType: "video/mp4",
@@ -140,6 +171,20 @@ function playerResponse(overrides: Record<string, unknown> = {}): unknown {
             languageCode: "en",
             name: { simpleText: "English" },
           },
+          {
+            // Auto-generated duplicate of the same language (kind: "asr").
+            baseUrl: "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&kind=asr",
+            languageCode: "en",
+            kind: "asr",
+            name: { simpleText: "English (auto-generated)" },
+          },
+          {
+            // ASR-only language: kept, labeled as auto. ANDROID responses
+            // carry no name.simpleText for these.
+            baseUrl: "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=de-DE&kind=asr",
+            languageCode: "de-DE",
+            kind: "asr",
+          },
         ],
       },
     },
@@ -154,7 +199,9 @@ test("player response parses into variants, subtitles and metadata", () => {
   assert.equal(extract.thumbnailUrl, "https://i.ytimg.com/big.jpg");
 
   // Ciphered format skipped; duplicate itag kept once; 1080p collapses to
-  // the mp4 flavor; muxed row is labeled apart from the video-only one.
+  // the mp4 flavor; muxed row is labeled apart from the video-only one; the
+  // four audio itags collapse to one row per codec family (best m4a + best
+  // webm — the low-tier twins are the same content at lower bitrate).
   assert.deepEqual(
     extract.variants.map((v) => [v.kind, v.label, v.container]),
     [
@@ -167,10 +214,17 @@ test("player response parses into variants, subtitles and metadata", () => {
   assert.equal(extract.variants[0]?.url, "https://rr.googlevideo.com/videoplayback?itag=137");
   assert.equal(extract.variants[0]?.codecs, "avc1.640028");
 
-  assert.equal(extract.subtitles.length, 1);
+  // One row per language: the asr duplicate of "en" is dropped, the asr-only
+  // "de-DE" track survives with an "(auto)" label.
+  assert.deepEqual(
+    extract.subtitles.map((s) => [s.label, s.language]),
+    [
+      ["English", "en"],
+      ["de-DE (auto)", "de-DE"],
+    ],
+  );
   const subtitle = extract.subtitles[0];
   assert.equal(subtitle?.format, "vtt");
-  assert.equal(subtitle?.language, "en");
   assert.ok(subtitle?.url.includes("fmt=vtt"), `missing fmt=vtt: ${subtitle?.url}`);
 });
 
@@ -182,7 +236,15 @@ test("unplayable and live responses are refused with the reason", () => {
   assert.throws(
     () =>
       parsePlayerResponse(
-        playerResponse({ videoDetails: { title: "t", lengthSeconds: "1", isLiveContent: true } }),
+        playerResponse({ videoDetails: { title: "t", lengthSeconds: "1", isLive: true } }),
+        "x",
+      ),
+    /live streams/,
+  );
+  assert.throws(
+    () =>
+      parsePlayerResponse(
+        playerResponse({ streamingData: { hlsManifestUrl: "https://manifest.googlevideo.com/manifest/hls/x" } }),
         "x",
       ),
     /live streams/,
@@ -191,4 +253,15 @@ test("unplayable and live responses are refused with the reason", () => {
     () => parsePlayerResponse(playerResponse({ streamingData: { formats: [], adaptiveFormats: [] } }), "x"),
     /no directly downloadable formats/,
   );
+});
+
+test("archived live replays extract like ordinary videos", () => {
+  // A completed live broadcast keeps isLiveContent but is not currently
+  // live — it is a plain VOD and must not be refused as a live stream.
+  const extract = parsePlayerResponse(
+    playerResponse({ videoDetails: { title: "replay", lengthSeconds: "3600", isLiveContent: true } }),
+    "x",
+  );
+  assert.equal(extract.title, "replay");
+  assert.equal(extract.duration, 3600);
 });

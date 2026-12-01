@@ -765,12 +765,24 @@ function pickAudio(media: MediaRecord, variant: MediaVariant): MediaVariant | un
     return undefined;
   }
   // DASH reps and extracted (YouTube) formats: a video-only rendition pairs
-  // with the best separate audio variant.
+  // with the best separate audio variant — same container family first, so
+  // an mp4 video pairs with m4a audio and keeps the output in mp4 (picking
+  // a fattest opus would force a needless mkv remux).
   if (media.kind === "dash" || variant.kind === "video") {
     const audios = media.variants.filter((v) => v.kind === "audio");
-    return audios.sort((a, b) => (b.bandwidth ?? 0) - (a.bandwidth ?? 0))[0];
+    const wanted = containerFamily(variant);
+    const matched = wanted ? audios.filter((a) => containerFamily(a) === wanted) : [];
+    return (matched.length > 0 ? matched : audios).sort(
+      (a, b) => (b.bandwidth ?? 0) - (a.bandwidth ?? 0),
+    )[0];
   }
   return undefined;
+}
+
+/** "webm" | "mp4" family of a variant's container ("" when unknown). */
+function containerFamily(v: MediaVariant): string {
+  if (v.container === "webm") return "webm";
+  return v.container === "mp4" || v.container === "m4a" ? "mp4" : "";
 }
 
 /**
