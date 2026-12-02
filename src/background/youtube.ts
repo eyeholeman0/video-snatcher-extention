@@ -23,6 +23,7 @@ import {
 } from "../shared/youtube.ts";
 import { logDetection } from "./log.ts";
 import { registry } from "./registry.ts";
+import { broadcastState } from "./router.ts";
 
 /** Extraction fetch budget (the CS replies with the full player response). */
 const EXTRACT_TIMEOUT_MS = 15_000;
@@ -32,8 +33,34 @@ const RETRY_DELAY_MS = 750;
 const RECENT_TTL_MS = 30_000;
 
 const recent = new Map<string, number>();
+/** tabId → why the last extraction failed (shown by the popup's empty state). */
+const errors = new Map<number, string>();
+
+/** Per-tab extraction failures, for the UI state. */
+export function youtubeErrors(): Record<number, string> {
+  return Object.fromEntries(errors);
+}
+
+function setError(tabId: number, error: string | undefined): void {
+  if (errors.get(tabId) === error) return;
+  if (error === undefined) errors.delete(tabId);
+  else errors.set(tabId, error);
+  void broadcastState();
+}
 /** frame key → videoId of the newest extraction request (last one wins). */
 const requested = new Map<string, string>();
+
+/**
+ * Forget a tab's recent-extraction marks and error when its detection
+ * session starts over: a reload wipes the record, so the same video must
+ * extract again.
+ */
+export function clearYoutubeRecentForTab(tabId: number): void {
+  errors.delete(tabId);
+  for (const key of recent.keys()) {
+    if (key.startsWith(`${tabId}|`)) recent.delete(key);
+  }
+}
 
 /**
  * Register the YouTube extraction triggers. Must run synchronously at the
@@ -51,11 +78,9 @@ export function startYoutubeExtractor(): void {
       try {
         await maybeExtract(details.tabId, details.frameId, details.url);
       } catch (err) {
-        logDetection(
-          "yt:extract-failed",
-          { url: details.url, error: err instanceof Error ? err.message : String(err) },
-          "warn",
-        );
+        const error = err instanceof Error ? err.message : String(err);
+        logDetection("yt:extract-failed", { url: details.url, error }, "warn");
+        if (details.frameId === 0) setError(details.tabId, error);
       }
     })();
   };
@@ -77,6 +102,8 @@ async function maybeExtract(tabId: number, frameId: number, frameUrl: string): P
     return;
   }
   recent.set(recentKey, Date.now());
+  // A new video in the top frame: the previous video's error is stale.
+  if (frameId === 0) setError(tabId, undefined);
 
   try {
     const registered = await extractVideo(tabId, frameId, frameUrl, videoId);
@@ -196,6 +223,13 @@ async function requestPlayer(
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
       logDetection("yt:fetchText-error", { attempt, error }, "warn");
+      // Tabs opened before the extension was installed/reloaded have no
+      // content script (YouTube's SPA never reloads them) — inject it once.
+      if (attempt === 0 && /Receiving end does not exist/i.test(error)) {
+        await chrome.scripting
+          .executeScript({ target: { tabId, frameIds: [frameId] }, files: ["content/page-fetch.js"] })
+          .catch(() => undefined);
+      }
     }
     if (attempt === 0) await delay(RETRY_DELAY_MS);
   }

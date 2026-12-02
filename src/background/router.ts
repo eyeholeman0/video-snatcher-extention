@@ -11,6 +11,7 @@ import { history } from "./history.ts";
 import { PreviewManager } from "./previews.ts";
 import { registry } from "./registry.ts";
 import { settings } from "./settings.ts";
+import { youtubeErrors } from "./youtube.ts";
 
 type UiMessage = UiToSw | OffscreenToSw;
 
@@ -127,7 +128,7 @@ export async function buildUiState(tabId?: number): Promise<UiState> {
   // tab it shows, and broadcasts must serve popups targeting other tabs.
   const media: MediaRecord[] = await registry.all();
   const jobs: DownloadJob[] = downloader.jobs();
-  return { activeTabId, media, jobs, settings: await settings.get() };
+  return { activeTabId, media, jobs, settings: await settings.get(), youtubeErrors: youtubeErrors() };
 }
 
 /** Push current state to any open popup; silently ignore when none. */

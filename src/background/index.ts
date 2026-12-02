@@ -17,7 +17,7 @@ import { activeDownloadMediaIds, broadcastState, startRouter } from "./router.ts
 import { registry } from "./registry.ts";
 import { settings } from "./settings.ts";
 import { startSniffer } from "./sniffer.ts";
-import { startYoutubeExtractor } from "./youtube.ts";
+import { clearYoutubeRecentForTab, startYoutubeExtractor } from "./youtube.ts";
 
 // Belt and braces: a stray unhandled rejection must never surface as an
 // "extension error" in chrome://extensions — log and move on instead.
@@ -41,6 +41,7 @@ downloader.onChange(() => void broadcastState());
 chrome.tabs.onActivated.addListener(() => void updateBadge());
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearRecentForTab(tabId);
+  clearYoutubeRecentForTab(tabId);
   registry.clearTab(tabId).catch(reportSwError);
 });
 // A page navigation starts a new "detection session": clear the old
@@ -55,6 +56,7 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   // redirect-and-back) re-register on its next network request instead of
   // waiting out the detector's dedup TTL.
   clearRecentForTab(details.tabId);
+  clearYoutubeRecentForTab(details.tabId);
   registry
     .keepOnly(details.tabId, activeDownloadMediaIds())
     .then(() => updateBadge())

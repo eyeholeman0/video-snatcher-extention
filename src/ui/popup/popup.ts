@@ -149,6 +149,11 @@ function renderMedia(): void {
   const media = visibleMedia();
   byId("empty-state").hidden = media.length > 0;
   byId("clear-media").hidden = media.length === 0;
+  const tabId = targetTabId() ?? state?.activeTabId ?? null;
+  const ytError = tabId === null ? undefined : state?.youtubeErrors?.[tabId];
+  const ytErrorEl = byId("yt-error");
+  ytErrorEl.hidden = !ytError;
+  ytErrorEl.textContent = ytError ? `YouTube refused this video: ${ytError}` : "";
 
   for (const item of media) {
     list.append(mediaCard(item));

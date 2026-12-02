@@ -186,4 +186,6 @@ export interface UiState {
   media: MediaRecord[];
   jobs: DownloadJob[];
   settings: Settings;
+  /** tabId → why YouTube extraction failed there (all tabs, like `media`). */
+  youtubeErrors: Record<number, string>;
 }

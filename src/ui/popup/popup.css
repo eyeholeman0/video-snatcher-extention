@@ -350,6 +350,10 @@ progress {
   font-size: 11px;
 }
 
+#yt-error {
+  color: var(--danger);
+}
+
 .history-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
